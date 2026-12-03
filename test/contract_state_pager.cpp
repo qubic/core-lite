@@ -200,6 +200,42 @@ TEST(ContractStatePagerTest, ConcurrentColdFaultsAreSerializedWithoutCorruption)
     EXPECT_EQ(pagerHash(state), canonicalHash(state.data, size));
 }
 
+#ifdef __linux__
+TEST(ContractStatePagerTest, SaveSeeksOverZeroBlocksWithoutRestoringThem)
+{
+    const size_t size = 8 * 65536 + 37;
+    ManagedState state(size);
+    const size_t blockSize = state.pager->getBlockSize();
+
+    std::vector<unsigned char> expected(size, 0);
+    for (const size_t block : {(size_t)2, (size_t)5})
+    {
+        std::memset(state.data + block * blockSize, 0xA5, blockSize);
+        std::memset(expected.data() + block * blockSize, 0xA5, blockSize);
+    }
+    state.data[size - 1] = 0x11;
+    expected[size - 1] = 0x11;
+    const size_t residentBefore = ContractStatePager::getResidentBytes();
+    EXPECT_TRUE(ContractStatePager::isZeroBlockAt(state.data));
+    EXPECT_FALSE(ContractStatePager::isZeroBlockAt(state.data + 2 * blockSize));
+    EXPECT_FALSE(ContractStatePager::isZeroBlockAt(expected.data()));
+
+    FILE* file = tmpfile();
+    ASSERT_NE(file, nullptr);
+    bool endsWithHole = false;
+    ASSERT_TRUE(writeToHostFile(file, state.data, size, endsWithHole));
+    ASSERT_EQ(fflush(file), 0);
+
+    // a zero block that was read to be saved would have been restored, and would count as resident now.
+    EXPECT_EQ(ContractStatePager::getResidentBytes(), residentBefore);
+
+    std::vector<unsigned char> saved(size, 0xFF);
+    ASSERT_EQ(pread(fileno(file), saved.data(), size, 0), (ssize_t)size);
+    EXPECT_EQ(saved, expected);
+    fclose(file);
+}
+#endif
+
 TEST(ContractStatePagerTest, EvictionReleasesNativePages)
 {
     ManagedState state(4 * K12_chunkSize);

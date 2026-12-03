@@ -481,19 +481,26 @@ static FILE* openHostFileForSave(const CHAR16* fileName, const CHAR16* directory
     return file;
 }
 
+// set by a pager that holds a block as zero without it being readable, so a save seeks over the block instead of faulting it in.
+inline bool (*knownZeroBlock)(const unsigned char* block) = nullptr;
+
 // Writes at the current position. On Linux all-zero blocks are seeked over, so the file system keeps a
 // hole there; a read returns the same bytes.
 static bool writeToHostFile(FILE* file, const unsigned char* buffer, unsigned long long size, bool& endsWithHole)
 {
 #if defined(__linux__)
     constexpr unsigned long long blockSize = 4096;
+    const auto isZeroAt = [&](unsigned long long position)
+    {
+        return (knownZeroBlock && knownZeroBlock(buffer + position)) || isZeroBlock(buffer + position, blockSize);
+    };
     unsigned long long offset = 0;
     while (offset < size)
     {
         // A short last block is written, so only whole blocks become holes.
-        const bool runIsZero = size - offset >= blockSize && isZeroBlock(buffer + offset, blockSize);
+        const bool runIsZero = size - offset >= blockSize && isZeroAt(offset);
         unsigned long long runEnd = offset;
-        while (runEnd < size && (size - runEnd >= blockSize && isZeroBlock(buffer + runEnd, blockSize)) == runIsZero)
+        while (runEnd < size && (size - runEnd >= blockSize && isZeroAt(runEnd)) == runIsZero)
         {
             runEnd += size - runEnd < blockSize ? size - runEnd : blockSize;
         }

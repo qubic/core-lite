@@ -7,6 +7,7 @@ constexpr unsigned int contractCount = CONTRACT_STATE_PAGER_CONTRACT_COUNT;
 #endif
 
 #include "k12_digest_cache.h"
+#include "platform/file_io.h"
 
 #include <algorithm>
 #include <atomic>
@@ -165,6 +166,13 @@ public:
         }
         coldFaultLock.clear(std::memory_order_release);
         return success;
+    }
+
+    // true when the block holding this address is held as zero, which a reader can rely on without faulting the block in.
+    static bool isZeroBlockAt(const unsigned char* address)
+    {
+        ContractStatePager* pager = findPager((void*)address);
+        return pager && pager->blocks[pager->blockIndex((void*)address)].state.load(std::memory_order_acquire) == BlockState::Zero;
     }
 
     static size_t tryEvictBlocks(size_t requiredSize = 0)
@@ -727,6 +735,7 @@ private:
             }
             std::call_once(bloscInitOnce, []() { blosc2_init(); });
             std::thread(pagerLoop).detach();
+            knownZeroBlock = isZeroBlockAt;
         });
     }
 
