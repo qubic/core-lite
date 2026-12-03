@@ -13437,6 +13437,12 @@ void signalHandler(int sig, siginfo_t* si, void* /*ucontext*/) {
 
         std::cout << Color::red << "[ERROR] " << Color::reset << "Segmentation fault (signal " << sig << ") detected. Stack trace:" << std::endl;
         std::cout << boost::stacktrace::to_string(st) << std::endl;
+        void* faultAddress = si ? si->si_addr : nullptr;
+        std::cout << "Fault address " << faultAddress;
+#ifdef LITE_SC_PAGER
+        std::cout << ": " << ContractStatePager::describeFault(faultAddress);
+#endif
+        std::cout << std::endl;
         std::cout << Color::blue << "======= Please report the above stack trace to team for debugging. Thank you! =======" << std::endl;
 
 #ifndef TESTNET
