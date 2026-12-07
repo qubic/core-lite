@@ -772,10 +772,14 @@ struct ScoreBpp9000
     static_assert(SIMD_MAX_FIXUPS <= 65536, "fix-up windows pack a pool index into 16 bits");
 
     // bpState[buffer][row] = { plane0, plane1 }, bit l = lane l's trit bit; rows in ordNeuron order.
-    unsigned long long bpState[2][maxNumberOfNeurons][2];
+    // The batch state and the group tables are views into padded stores, bound per walk to start on a cache
+    // line: the engine is only 8-byte aligned, and a 64-byte block off the line costs two lines per access.
+    unsigned long long bpStateStore[2 * maxNumberOfNeurons * 2 + 8];
+    unsigned long long (*bpState)[maxNumberOfNeurons][2];
     unsigned char bpTab[maxNumberOfNeurons][64];
     // One table per group of four rows: row r of the group has its LUT in bits 2r and 2r + 1 of each entry.
-    unsigned char bpTabInt[maxNumberOfNeurons / 4][64];
+    unsigned char bpTabIntStore[(maxNumberOfNeurons / 4) * 64 + 64];
+    unsigned char (*bpTabInt)[64];
     // Base sources of each row, s0 | s1 << 16 | s2 << 32: s0 and s1 as doubled row indices, s2 as the byte offset
     // of its 64-lane row, so a shift and an index scale address the rows of both batch widths. bpTab holds each
     // neuron's LUT by code.
@@ -835,7 +839,8 @@ struct ScoreBpp9000
 
     // Batch width: 64 lanes (bpState) or 32 lanes (bpState32).
     unsigned int bpWidth;
-    unsigned int bpState32[2][maxNumberOfNeurons][2];
+    unsigned int bpState32Store[2 * maxNumberOfNeurons * 2 + 16];
+    unsigned int (*bpState32)[maxNumberOfNeurons][2];
     unsigned char bpPermIn32[32];
     unsigned char bpPermOut32[32];
 
@@ -998,9 +1003,18 @@ struct ScoreBpp9000
         return (e % 3) | (((e / 3) % 3) << 2) | ((e / 9) << 4);
     }
 
+    static void* bpCacheLineStart(void* store)
+    {
+        return (void*)(((unsigned long long)store + 63) & ~63ULL);
+    }
+
     // Transpose and regroup permutations for 64- and 32-lane batches.
     void buildBpConstants()
     {
+        bpState = (unsigned long long (*)[maxNumberOfNeurons][2])bpCacheLineStart(bpStateStore);
+        bpState32 = (unsigned int (*)[maxNumberOfNeurons][2])bpCacheLineStart(bpState32Store);
+        bpTabInt = (unsigned char (*)[64])bpCacheLineStart(bpTabIntStore);
+
         const unsigned int base[6] = { 0, 8, 16, 24, 64, 72 };
         for (unsigned int j = 0; j < 8; ++j)
         {
