@@ -260,9 +260,9 @@ static constexpr long long NEURON_VALUE_LIMIT = 1LL;
 
 #ifdef TESTNET
   #ifdef LONG_RUN_LOCAL_TESTNET
-  // 60 days at 1s ticks; see doc/long_run_local_testnet.md
+  // 60 days at 1s ticks; with the 3 ticks added below a multiple of the computor count. see doc/long_run_local_testnet.md
   #ifndef LONG_RUN_EPOCH_TICK_CAPACITY
-  #define LONG_RUN_EPOCH_TICK_CAPACITY 5184244ULL
+  #define LONG_RUN_EPOCH_TICK_CAPACITY 5184241ULL
   #endif
   #define TESTNET_EPOCH_DURATION LONG_RUN_EPOCH_TICK_CAPACITY
   #else

@@ -108,8 +108,13 @@ static_assert((unsigned long long)REVENUE_TX_DIM* REVENUE_M_MAX* REVENUE_M_MAX
 
 // Per-period TX factor: tick scores normalized per 64-round period, then averaged over the epoch
 static constexpr unsigned int REVENUE_PERIOD_TICKS = 64 * NUMBER_OF_COMPUTORS;
+#ifdef LONG_RUN_LOCAL_TESTNET
+// a long-run epoch outlasts 64 periods. a multiple of 5 keeps the size check on PeriodTxFactor below true.
+static constexpr unsigned int REVENUE_MAX_PERIODS = ((MAX_NUMBER_OF_TICKS_PER_EPOCH - 1) / REVENUE_PERIOD_TICKS / 5 + 1) * 5;
+#else
 // Fixed instead of derived from MAX_NUMBER_OF_TICKS_PER_EPOCH: the revenue data remap needs a fixed part of constant size
 static constexpr unsigned int REVENUE_MAX_PERIODS = 64;
+#endif
 static_assert((MAX_NUMBER_OF_TICKS_PER_EPOCH - 1) / REVENUE_PERIOD_TICKS + 1 <= REVENUE_MAX_PERIODS,
     "An epoch must fit in REVENUE_MAX_PERIODS periods");
 struct PeriodTxFactor
