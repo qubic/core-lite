@@ -766,16 +766,23 @@ struct ScoreBpp9000
     static constexpr unsigned int SIMD_LANES = 64;
     static_assert(SIMD_LANES == 64, "a bit-plane row is one 64-bit word per plane");
     static_assert(populationThreshold % 4 == 0, "rows are stored four to a 64-byte group");
-    static_assert(populationThreshold <= 65536, "bpRec packs internal row indices into 16-bit fields");
+    static_assert(populationThreshold <= 32768, "bpRec packs doubled row indices into 16-bit fields");
 
     static constexpr unsigned int SIMD_MAX_FIXUPS = SIMD_LANES * BPP9000_MAX_CHANGES_PER_STEP;
     static_assert(SIMD_MAX_FIXUPS <= 65536, "fix-up windows pack a pool index into 16 bits");
 
     // bpState[buffer][row] = { plane0, plane1 }, bit l = lane l's trit bit; rows in ordNeuron order.
-    unsigned long long bpState[2][maxNumberOfNeurons][2];
+    // The batch state and the group tables are views into padded stores, bound per walk to start on a cache
+    // line: the engine is only 8-byte aligned, and a 64-byte block off the line costs two lines per access.
+    unsigned long long bpStateStore[2 * maxNumberOfNeurons * 2 + 8];
+    unsigned long long (*bpState)[maxNumberOfNeurons][2];
     unsigned char bpTab[maxNumberOfNeurons][64];
-    unsigned char bpTabInt[maxNumberOfNeurons][64];
-    // Base sources of each row as row indices: s0 | s1 << 16 | s2 << 32. bpTab/bpTabInt hold the LUT by code.
+    // One table per group of four rows: row r of the group has its LUT in bits 2r and 2r + 1 of each entry.
+    unsigned char bpTabIntStore[(maxNumberOfNeurons / 4) * 64 + 64];
+    unsigned char (*bpTabInt)[64];
+    // Base sources of each row, s0 | s1 << 16 | s2 << 32: s0 and s1 as doubled row indices, s2 as the byte offset
+    // of its 64-lane row, so a shift and an index scale address the rows of both batch widths. bpTab holds each
+    // neuron's LUT by code.
     unsigned long long bpRec[maxNumberOfNeurons];
     unsigned int ordNeuron[maxNumberOfNeurons];
     unsigned int intIdx[maxNumberOfNeurons];
@@ -806,7 +813,7 @@ struct ScoreBpp9000
     struct BpWireFix
     {
         unsigned long long mask;
-        unsigned int alt;
+        unsigned int alt;   // doubled row index, like the sources in bpRec
         unsigned int role;
     };
     struct BpLutFix
@@ -815,6 +822,8 @@ struct ScoreBpp9000
         unsigned char code;
         unsigned char value;
     };
+    // Three entries per BP_WPAD row: at most 1.5 per fix-up, plus the rows that only complete a group.
+    static_assert(SIMD_MAX_FIXUPS >= 72, "bpWireFix must hold the padded rows");
     BpWireFix bpWireFix[2 * SIMD_MAX_FIXUPS];
     BpLutFix bpLutFix[SIMD_MAX_FIXUPS];
 
@@ -830,7 +839,8 @@ struct ScoreBpp9000
 
     // Batch width: 64 lanes (bpState) or 32 lanes (bpState32).
     unsigned int bpWidth;
-    unsigned int bpState32[2][maxNumberOfNeurons][2];
+    unsigned int bpState32Store[2 * maxNumberOfNeurons * 2 + 16];
+    unsigned int (*bpState32)[maxNumberOfNeurons][2];
     unsigned char bpPermIn32[32];
     unsigned char bpPermOut32[32];
 
@@ -993,9 +1003,18 @@ struct ScoreBpp9000
         return (e % 3) | (((e / 3) % 3) << 2) | ((e / 9) << 4);
     }
 
+    static void* bpCacheLineStart(void* store)
+    {
+        return (void*)(((unsigned long long)store + 63) & ~63ULL);
+    }
+
     // Transpose and regroup permutations for 64- and 32-lane batches.
     void buildBpConstants()
     {
+        bpState = (unsigned long long (*)[maxNumberOfNeurons][2])bpCacheLineStart(bpStateStore);
+        bpState32 = (unsigned int (*)[maxNumberOfNeurons][2])bpCacheLineStart(bpState32Store);
+        bpTabInt = (unsigned char (*)[64])bpCacheLineStart(bpTabIntStore);
+
         const unsigned int base[6] = { 0, 8, 16, 24, 64, 72 };
         for (unsigned int j = 0; j < 8; ++j)
         {
@@ -1157,11 +1176,15 @@ struct ScoreBpp9000
         {
             const unsigned int n = ordNeuron[i];
             const unsigned int* w = &simdWire[n * numberOfNeighbors];
-            bpRec[i] = (unsigned long long)intIdx[w[0]] | ((unsigned long long)intIdx[w[1]] << 16)
-                | ((unsigned long long)intIdx[w[2]] << 32);
+            bpRec[i] = (unsigned long long)(2 * intIdx[w[0]]) | ((unsigned long long)(2 * intIdx[w[1]]) << 16)
+                | ((unsigned long long)(16 * intIdx[w[2]]) << 32);
             const unsigned int shiftBits = 2 * (i & 3);
-            const __m512i t = _mm512_loadu_si512((const void*)bpTab[n]);
-            _mm512_storeu_si512((void*)bpTabInt[i], _mm512_sll_epi16(t, _mm_cvtsi32_si128((int)shiftBits)));
+            __m512i t = _mm512_sll_epi16(_mm512_loadu_si512((const void*)bpTab[n]), _mm_cvtsi32_si128((int)shiftBits));
+            if (shiftBits != 0)
+            {
+                t = _mm512_or_si512(t, _mm512_loadu_si512((const void*)bpTabInt[i / 4]));
+            }
+            _mm512_storeu_si512((void*)bpTabInt[i / 4], t);
         }
         const unsigned int fixStart = bpCleanGroups * 4;
         if (rows > fixStart)
@@ -1640,6 +1663,23 @@ struct ScoreBpp9000
             }
             bpNeuronShape[n] = shape;
         }
+
+        // Rows of a shape that do not fill a whole group run as BP_WPAD, which covers any row with at most one
+        // fix-up per slot, so only the last group of the batch is left to the general row.
+        unsigned int shapeRows[BP_SHAPES] = {};
+        for (unsigned int n = 0; n < (unsigned int)populationThreshold; ++n)
+        {
+            shapeRows[bpNeuronShape[n]] += wireEvalSet[n];
+        }
+        for (unsigned int n = 0; n < (unsigned int)populationThreshold; ++n)
+        {
+            const unsigned char shape = bpNeuronShape[n];
+            if (wireEvalSet[n] && (shape < BP_WPAD || shape == BP_CLEAN) && (shapeRows[shape] & 3) != 0)
+            {
+                bpNeuronShape[n] = BP_WPAD;
+                --shapeRows[shape];
+            }
+        }
         buildOrder(wireEvalSet);
 
         unsigned int pos = 0;
@@ -1653,7 +1693,7 @@ struct ScoreBpp9000
                 {
                     const int k = wireFixupHead[n * numberOfNeighbors + r];
                     bpWireFix[pos].mask = (k >= 0) ? rowMaskOf(wireFixups[k].laneMask) : 0ULL;
-                    bpWireFix[pos].alt = (k >= 0) ? intIdx[wireFixups[k].altOffset] : intIdx[simdWire[n * numberOfNeighbors + r]];
+                    bpWireFix[pos].alt = 2 * ((k >= 0) ? intIdx[wireFixups[k].altOffset] : intIdx[simdWire[n * numberOfNeighbors + r]]);
                     bpWireFix[pos].role = r;
                     ++pos;
                 }
@@ -1665,7 +1705,7 @@ struct ScoreBpp9000
                     for (int k = wireFixupHead[n * numberOfNeighbors + r]; k >= 0; k = wireFixups[k].next)
                     {
                         bpWireFix[pos].mask = rowMaskOf(wireFixups[k].laneMask);
-                        bpWireFix[pos].alt = intIdx[wireFixups[k].altOffset];
+                        bpWireFix[pos].alt = 2 * intIdx[wireFixups[k].altOffset];
                         bpWireFix[pos].role = r;
                         ++pos;
                     }
@@ -1979,48 +2019,60 @@ struct ScoreBpp9000
     }
 
     // One byte per lane: code = t0 | t1 << 2 | t2 << 4 from the three source rows (bits 6-7 undefined).
-    static inline __m512i bpCode(__m512i a, __m512i b, __m512i c, __m512i permIn, __m512i eyeRev)
+    // permIn reads a and b from the low half of the first table and c from the low quarter of the second.
+    static inline __m512i bpCode(__m128i a, __m128i b, __m128i c, __m512i permIn, __m512i eyeRev)
     {
-        const __m256i a256 = _mm512_castsi512_si256(a);
-        const __m512i ab = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_inserti128_si256(a256, _mm512_castsi512_si128(b), 1)), a256, 1);
-        const __m512i planes = _mm512_permutex2var_epi8(ab, permIn, c);
+        const __m512i ab = _mm512_zextsi256_si512(_mm256_inserti128_si256(_mm256_zextsi128_si256(a), b, 1));
+        const __m512i planes = _mm512_permutex2var_epi8(ab, permIn, _mm512_zextsi128_si512(c));
         return _mm512_gf2p8affine_epi64_epi8(eyeRev, planes, 0);
     }
 
-    static inline __m512i bpCodeRows(const unsigned long long (*prev)[2], unsigned int ra, unsigned int rb, unsigned int rc,
-        __m512i permIn, __m512i eyeRev)
+    // The three source rows of a bpRec entry.
+    static inline __m128i bpSrc(const unsigned long long (*prev)[2], unsigned long long byteOffset)
     {
-        const __m256i a256 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)(const void*)prev[ra]));
-        const __m256i ab256 = _mm256_inserti128_si256(a256, _mm_loadu_si128((const __m128i*)(const void*)prev[rb]), 1);
-        const __m512i ab = _mm512_inserti64x4(_mm512_castsi256_si512(ab256), a256, 1);
-        const __m512i c = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*)(const void*)prev[rc]));
-        return _mm512_gf2p8affine_epi64_epi8(eyeRev, _mm512_permutex2var_epi8(ab, permIn, c), 0);
+        return _mm_loadu_si128((const __m128i*)(const void*)((const unsigned char*)prev + byteOffset));
     }
 
-    static inline __m512i bpRow(const unsigned long long (*prev)[2], unsigned int row)
+    static inline __m128i bpSrc0(const unsigned long long (*prev)[2], unsigned long long rec)
     {
-        return _mm512_broadcast_i64x2(_mm_loadu_si128((const __m128i*)(const void*)prev[row]));
+        return bpSrc(prev, 8 * (rec & 0xFFFF));
+    }
+
+    static inline __m128i bpSrc1(const unsigned long long (*prev)[2], unsigned long long rec)
+    {
+        return bpSrc(prev, 8 * ((rec >> 16) & 0xFFFF));
+    }
+
+    static inline __m128i bpSrc2(const unsigned long long (*prev)[2], unsigned long long rec)
+    {
+        return bpSrc(prev, rec >> 32);
+    }
+
+    static inline __m512i bpCodeRows(const unsigned long long (*prev)[2], unsigned long long rec, __m512i permIn, __m512i eyeRev)
+    {
+        return bpCode(bpSrc0(prev, rec), bpSrc1(prev, rec), bpSrc2(prev, rec), permIn, eyeRev);
     }
 
     static inline __m512i bpCleanRow(const unsigned long long (*prev)[2], const unsigned long long* rec,
-        const unsigned char (*tab)[64], unsigned int i, __m512i permIn, __m512i eyeRev)
+        const unsigned char (*tab)[64], unsigned long long i, __m512i permIn, __m512i eyeRev)
     {
-        const unsigned long long r = rec[i];
-        const __m512i code = bpCodeRows(prev, (unsigned int)(r & 0xFFFF), (unsigned int)((r >> 16) & 0xFFFF), (unsigned int)((r >> 32) & 0xFFFF),
-            permIn, eyeRev);
-        return _mm512_permutexvar_epi8(code, _mm512_loadu_si512((const void*)tab[i]));
+        const __m512i code = bpCodeRows(prev, rec[i], permIn, eyeRev);
+        return _mm512_permutexvar_epi8(code, _mm512_loadu_si512((const void*)tab[i / 4]));
     }
 
-    // Four rows' outputs transposed back into bit-planes and stored with one 64-byte write.
-    static inline void bpStore4(unsigned long long (*out)[2], unsigned int i0, __m512i o0, __m512i o1, __m512i o2,
+    // Each row's bit pair picked out of its lookup, then four rows transposed back into bit-planes and stored
+    // with one 64-byte write.
+    static inline void bpStore4(unsigned long long (*out)[2], unsigned long long i0, __m512i o0, __m512i o1, __m512i o2,
         __m512i o3, __m512i permOut, __m512i eye)
     {
-        const __m512i packed = _mm512_or_si512(_mm512_ternarylogic_epi64(o0, o1, o2, 0xFE), o3);
+        const __m512i lowRows = _mm512_ternarylogic_epi64(_mm512_set1_epi8(0x0C), o1, o0, 0xCA);
+        const __m512i highRows = _mm512_ternarylogic_epi64(_mm512_set1_epi8((char)0xC0), o3, o2, 0xCA);
+        const __m512i packed = _mm512_ternarylogic_epi64(_mm512_set1_epi8((char)0xF0), highRows, lowRows, 0xCA);
         _mm512_storeu_si512((void*)out[i0], _mm512_permutexvar_epi8(permOut, _mm512_gf2p8affine_epi64_epi8(eye, packed, 0)));
     }
 
     static inline void bpCleanGroup(const unsigned long long (*prev)[2], unsigned long long (*out)[2],
-        const unsigned long long* rec, const unsigned char (*tab)[64], unsigned int i0,
+        const unsigned long long* rec, const unsigned char (*tab)[64], unsigned long long i0,
         __m512i permIn, __m512i permOut, __m512i eye, __m512i eyeRev)
     {
         const __m512i o0 = bpCleanRow(prev, rec, tab, i0 + 0, permIn, eyeRev);
@@ -2031,9 +2083,9 @@ struct ScoreBpp9000
     }
 
     // Lanes in f.mask read the alternate source row.
-    static inline __m512i bpMerge(const unsigned long long (*prev)[2], __m512i base, const BpWireFix& f)
+    static inline __m128i bpMerge(const unsigned long long (*prev)[2], __m128i base, const BpWireFix& f)
     {
-        return _mm512_ternarylogic_epi64(_mm512_set1_epi64((long long)f.mask), bpRow(prev, f.alt), base, 0xCA);
+        return _mm_ternarylogic_epi64(_mm_set1_epi64x((long long)f.mask), bpSrc(prev, 8ULL * f.alt), base, 0xCA);
     }
 
     // Positions in f.mask whose code equals f.code take f.value.
@@ -2043,12 +2095,12 @@ struct ScoreBpp9000
         return _mm512_mask_mov_epi8(out, hit, _mm512_set1_epi8((char)f.value));
     }
 
-    __m512i bpDirtyRow(const unsigned long long (*prev)[2], unsigned int i, __m512i permIn, __m512i eyeRev) const
+    __m512i bpDirtyRow(const unsigned long long (*prev)[2], unsigned long long i, __m512i permIn, __m512i eyeRev) const
     {
         const unsigned long long r = bpRec[i];
-        __m512i a = bpRow(prev, (unsigned int)(r & 0xFFFF));
-        __m512i b = bpRow(prev, (unsigned int)((r >> 16) & 0xFFFF));
-        __m512i c = bpRow(prev, (unsigned int)((r >> 32) & 0xFFFF));
+        __m128i a = bpSrc0(prev, r);
+        __m128i b = bpSrc1(prev, r);
+        __m128i c = bpSrc2(prev, r);
         const unsigned int shape = bpRowShape[i];
         const unsigned int fx = bpRowFix[i] & 0xFFFF;
         const unsigned int fixEnd = fx + (bpRowFix[i] >> 16);
@@ -2090,7 +2142,7 @@ struct ScoreBpp9000
             break;
         }
         const __m512i code = bpCode(a, b, c, permIn, eyeRev);
-        __m512i o = _mm512_permutexvar_epi8(code, _mm512_loadu_si512((const void*)bpTabInt[i]));
+        __m512i o = _mm512_permutexvar_epi8(code, _mm512_loadu_si512((const void*)bpTabInt[i / 4]));
         if (shape >= BP_L1 && shape <= BP_LN)
         {
             const __m512i clean = _mm512_and_si512(code, _mm512_set1_epi8(0x3F));
@@ -2107,22 +2159,27 @@ struct ScoreBpp9000
         return o;
     }
 
+    // Fix-up entries of one row of a uniform run; a run's entries are consecutive, in row order.
+    static constexpr unsigned long long bpShapeFixes(unsigned int shape)
+    {
+        return (shape == BP_WPAD) ? 3 : (shape == BP_L2) ? 2 : 1;
+    }
+
     template<unsigned int SHAPE>
-    __m512i bpShapeRow(const unsigned long long (*prev)[2], unsigned int i, __m512i permIn, __m512i eyeRev,
+    __m512i bpShapeRow(const unsigned long long (*prev)[2], unsigned long long i, unsigned long long fx, __m512i permIn, __m512i eyeRev,
         __m512i lowSix) const
     {
         const unsigned long long r = bpRec[i];
-        const unsigned int fx = bpRowFix[i] & 0xFFFF;
         __m512i code;
         if (SHAPE == BP_L1 || SHAPE == BP_L2)
         {
-            code = bpCodeRows(prev, (unsigned int)(r & 0xFFFF), (unsigned int)((r >> 16) & 0xFFFF), (unsigned int)((r >> 32) & 0xFFFF), permIn, eyeRev);
+            code = bpCodeRows(prev, r, permIn, eyeRev);
         }
         else
         {
-            __m512i a = bpRow(prev, (unsigned int)(r & 0xFFFF));
-            __m512i b = bpRow(prev, (unsigned int)((r >> 16) & 0xFFFF));
-            __m512i c = bpRow(prev, (unsigned int)((r >> 32) & 0xFFFF));
+            __m128i a = bpSrc0(prev, r);
+            __m128i b = bpSrc1(prev, r);
+            __m128i c = bpSrc2(prev, r);
             if (SHAPE == BP_W1R0 || SHAPE == BP_WPAD)
             {
                 a = bpMerge(prev, a, bpWireFix[fx]);
@@ -2145,7 +2202,7 @@ struct ScoreBpp9000
             }
             code = bpCode(a, b, c, permIn, eyeRev);
         }
-        __m512i o = _mm512_permutexvar_epi8(code, _mm512_loadu_si512((const void*)bpTabInt[i]));
+        __m512i o = _mm512_permutexvar_epi8(code, _mm512_loadu_si512((const void*)bpTabInt[i / 4]));
         if (SHAPE == BP_L1 || SHAPE == BP_L2)
         {
             const __m512i clean = _mm512_and_si512(code, lowSix);
@@ -2160,22 +2217,24 @@ struct ScoreBpp9000
 
     template<unsigned int SHAPE>
     void bpShapeGroup(const unsigned long long (*prev)[2], unsigned long long (*out)[2],
-        unsigned int i0, __m512i permIn, __m512i permOut, __m512i eye, __m512i eyeRev, __m512i lowSix) const
+        unsigned long long i0, unsigned long long fx, __m512i permIn, __m512i permOut, __m512i eye, __m512i eyeRev, __m512i lowSix) const
     {
-        const __m512i o0 = bpShapeRow<SHAPE>(prev, i0 + 0, permIn, eyeRev, lowSix);
-        const __m512i o1 = bpShapeRow<SHAPE>(prev, i0 + 1, permIn, eyeRev, lowSix);
-        const __m512i o2 = bpShapeRow<SHAPE>(prev, i0 + 2, permIn, eyeRev, lowSix);
-        const __m512i o3 = bpShapeRow<SHAPE>(prev, i0 + 3, permIn, eyeRev, lowSix);
+        const __m512i o0 = bpShapeRow<SHAPE>(prev, i0 + 0, fx, permIn, eyeRev, lowSix);
+        const __m512i o1 = bpShapeRow<SHAPE>(prev, i0 + 1, fx + bpShapeFixes(SHAPE), permIn, eyeRev, lowSix);
+        const __m512i o2 = bpShapeRow<SHAPE>(prev, i0 + 2, fx + 2 * bpShapeFixes(SHAPE), permIn, eyeRev, lowSix);
+        const __m512i o3 = bpShapeRow<SHAPE>(prev, i0 + 3, fx + 3 * bpShapeFixes(SHAPE), permIn, eyeRev, lowSix);
         bpStore4(out, i0, o0, o1, o2, o3, permOut, eye);
     }
 
     template<unsigned int SHAPE>
     void bpShapeRun(const unsigned long long (*prev)[2], unsigned long long (*out)[2],
-        unsigned int gBegin, unsigned int gEnd, __m512i permIn, __m512i permOut, __m512i eye, __m512i eyeRev, __m512i lowSix) const
+        unsigned long long gBegin, unsigned long long gEnd, __m512i permIn, __m512i permOut, __m512i eye, __m512i eyeRev, __m512i lowSix) const
     {
-        for (unsigned int g = gBegin; g < gEnd; ++g)
+        unsigned long long fx = bpRowFix[gBegin * 4] & 0xFFFF;
+        for (unsigned long long g = gBegin; g < gEnd; ++g)
         {
-            bpShapeGroup<SHAPE>(prev, out, g * 4, permIn, permOut, eye, eyeRev, lowSix);
+            bpShapeGroup<SHAPE>(prev, out, g * 4, fx, permIn, permOut, eye, eyeRev, lowSix);
+            fx += 4 * bpShapeFixes(SHAPE);
         }
     }
 
@@ -2201,7 +2260,7 @@ struct ScoreBpp9000
         const __m512i eye = _mm512_set1_epi64((long long)0x8040201008040201ULL);
         const __m512i eyeRev = _mm512_set1_epi64((long long)0x0102040810204080ULL);
         const __m512i lowSix = _mm512_set1_epi8(0x3F);
-        const unsigned int cleanGroups = bpCleanGroups;
+        const unsigned long long cleanGroups = bpCleanGroups;
         const unsigned int numRuns = bpNumRuns;
         const unsigned int ic = intIdx[controlIndex];
         const unsigned int io = intIdx[outputIndex];
@@ -2216,14 +2275,14 @@ struct ScoreBpp9000
             }
             const unsigned long long (*prev)[2] = bpState[prevIdx];
             unsigned long long (*out)[2] = bpState[outIdx];
-            for (unsigned int g = 0; g < cleanGroups; ++g)
+            for (unsigned long long g = 0; g < cleanGroups; ++g)
             {
                 bpCleanGroup(prev, out, bpRec, bpTabInt, g * 4, permIn, permOut, eye, eyeRev);
             }
             for (unsigned int k = 0; k < numRuns; ++k)
             {
-                const unsigned int gb = bpRunBegin[k];
-                const unsigned int ge = bpRunEnd[k];
+                const unsigned long long gb = bpRunBegin[k];
+                const unsigned long long ge = bpRunEnd[k];
                 switch (bpRunShape[k])
                 {
                 case BP_W1R0: bpShapeRun<BP_W1R0>(prev, out, gb, ge, permIn, permOut, eye, eyeRev, lowSix); break;
@@ -2233,9 +2292,9 @@ struct ScoreBpp9000
                 case BP_L1: bpShapeRun<BP_L1>(prev, out, gb, ge, permIn, permOut, eye, eyeRev, lowSix); break;
                 case BP_L2: bpShapeRun<BP_L2>(prev, out, gb, ge, permIn, permOut, eye, eyeRev, lowSix); break;
                 default:
-                    for (unsigned int g = gb; g < ge; ++g)
+                    for (unsigned long long g = gb; g < ge; ++g)
                     {
-                        const unsigned int i0 = g * 4;
+                        const unsigned long long i0 = g * 4;
                         const __m512i o0 = bpDirtyRow(prev, i0 + 0, permIn, eyeRev);
                         const __m512i o1 = bpDirtyRow(prev, i0 + 1, permIn, eyeRev);
                         const __m512i o2 = bpDirtyRow(prev, i0 + 2, permIn, eyeRev);
@@ -2257,14 +2316,32 @@ struct ScoreBpp9000
     }
 
     // 32-lane batches: the same tick on ymm registers over bpState32.
-    static inline __m256i bpRow32(const unsigned int (*prev)[2], unsigned int row)
+    // The three source rows of a bpRec entry; a 32-lane row is half the size of the 64-lane one bpRec addresses.
+    static inline __m128i bpSrc32(const unsigned int (*prev)[2], unsigned long long byteOffset)
     {
-        return _mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i*)(const void*)prev[row]));
+        return _mm_loadl_epi64((const __m128i*)(const void*)((const unsigned char*)prev + byteOffset));
     }
 
-    static inline __m256i bpCode32(__m256i a, __m256i b, __m256i c, __m256i permIn, __m256i eyeRev)
+    static inline __m128i bpSrc032(const unsigned int (*prev)[2], unsigned long long rec)
     {
-        return _mm256_gf2p8affine_epi64_epi8(eyeRev, _mm256_permutex2var_epi8(_mm256_blend_epi32(a, b, 0x0C), permIn, c), 0);
+        return bpSrc32(prev, 4 * (rec & 0xFFFF));
+    }
+
+    static inline __m128i bpSrc132(const unsigned int (*prev)[2], unsigned long long rec)
+    {
+        return bpSrc32(prev, 4 * ((rec >> 16) & 0xFFFF));
+    }
+
+    static inline __m128i bpSrc232(const unsigned int (*prev)[2], unsigned long long rec)
+    {
+        return bpSrc32(prev, rec >> 33);
+    }
+
+    // permIn reads a and b from the low quarter of the first table and c from the second.
+    static inline __m256i bpCode32(__m128i a, __m128i b, __m128i c, __m256i permIn, __m256i eyeRev)
+    {
+        const __m256i ab = _mm256_zextsi128_si256(_mm_unpacklo_epi64(a, b));
+        return _mm256_gf2p8affine_epi64_epi8(eyeRev, _mm256_permutex2var_epi8(ab, permIn, _mm256_zextsi128_si256(c)), 0);
     }
 
     static inline __m256i bpLook32(__m256i code, const unsigned char* table)
@@ -2273,16 +2350,18 @@ struct ScoreBpp9000
             _mm256_loadu_si256((const __m256i*)(const void*)(table + 32)));
     }
 
-    static inline void bpStore32(unsigned int (*out)[2], unsigned int i0, __m256i o0, __m256i o1, __m256i o2, __m256i o3,
+    static inline void bpStore32(unsigned int (*out)[2], unsigned long long i0, __m256i o0, __m256i o1, __m256i o2, __m256i o3,
         __m256i permOut, __m256i eye)
     {
-        const __m256i packed = _mm256_or_si256(_mm256_ternarylogic_epi64(o0, o1, o2, 0xFE), o3);
+        const __m256i lowRows = _mm256_ternarylogic_epi64(_mm256_set1_epi8(0x0C), o1, o0, 0xCA);
+        const __m256i highRows = _mm256_ternarylogic_epi64(_mm256_set1_epi8((char)0xC0), o3, o2, 0xCA);
+        const __m256i packed = _mm256_ternarylogic_epi64(_mm256_set1_epi8((char)0xF0), highRows, lowRows, 0xCA);
         _mm256_storeu_si256((__m256i*)(void*)out[i0], _mm256_permutexvar_epi8(permOut, _mm256_gf2p8affine_epi64_epi8(eye, packed, 0)));
     }
 
-    static inline __m256i bpMerge32(const unsigned int (*prev)[2], __m256i base, const BpWireFix& f)
+    static inline __m128i bpMerge32(const unsigned int (*prev)[2], __m128i base, const BpWireFix& f)
     {
-        return _mm256_ternarylogic_epi64(_mm256_set1_epi64x((long long)f.mask), bpRow32(prev, f.alt), base, 0xCA);
+        return _mm_ternarylogic_epi64(_mm_cvtsi64_si128((long long)f.mask), bpSrc32(prev, 4ULL * f.alt), base, 0xCA);
     }
 
     static inline __m256i bpPatch32(__m256i out, __m256i cleanCode, const BpLutFix& f)
@@ -2291,15 +2370,14 @@ struct ScoreBpp9000
         return _mm256_mask_mov_epi8(out, hit, _mm256_set1_epi8((char)f.value));
     }
 
-    __m256i bpCleanRow32(const unsigned int (*prev)[2], unsigned int i, __m256i permIn, __m256i eyeRev) const
+    __m256i bpCleanRow32(const unsigned int (*prev)[2], unsigned long long i, __m256i permIn, __m256i eyeRev) const
     {
         const unsigned long long r = bpRec[i];
-        const __m256i code = bpCode32(bpRow32(prev, (unsigned int)(r & 0xFFFF)), bpRow32(prev, (unsigned int)((r >> 16) & 0xFFFF)),
-            bpRow32(prev, (unsigned int)((r >> 32) & 0xFFFF)), permIn, eyeRev);
-        return bpLook32(code, bpTabInt[i]);
+        const __m256i code = bpCode32(bpSrc032(prev, r), bpSrc132(prev, r), bpSrc232(prev, r), permIn, eyeRev);
+        return bpLook32(code, bpTabInt[i / 4]);
     }
 
-    void bpCleanGroup32(const unsigned int (*prev)[2], unsigned int (*out)[2], unsigned int i0,
+    void bpCleanGroup32(const unsigned int (*prev)[2], unsigned int (*out)[2], unsigned long long i0,
         __m256i permIn, __m256i permOut, __m256i eye, __m256i eyeRev) const
     {
         const __m256i o0 = bpCleanRow32(prev, i0 + 0, permIn, eyeRev);
@@ -2310,14 +2388,13 @@ struct ScoreBpp9000
     }
 
     template<unsigned int SHAPE>
-    __m256i bpShapeRow32(const unsigned int (*prev)[2], unsigned int i, __m256i permIn, __m256i eyeRev,
+    __m256i bpShapeRow32(const unsigned int (*prev)[2], unsigned long long i, unsigned long long fx, __m256i permIn, __m256i eyeRev,
         __m256i lowSix) const
     {
         const unsigned long long r = bpRec[i];
-        __m256i a = bpRow32(prev, (unsigned int)(r & 0xFFFF));
-        __m256i b = bpRow32(prev, (unsigned int)((r >> 16) & 0xFFFF));
-        __m256i c = bpRow32(prev, (unsigned int)((r >> 32) & 0xFFFF));
-        const unsigned int fx = bpRowFix[i] & 0xFFFF;
+        __m128i a = bpSrc032(prev, r);
+        __m128i b = bpSrc132(prev, r);
+        __m128i c = bpSrc232(prev, r);
         if (SHAPE == BP_W1R0 || SHAPE == BP_WPAD)
         {
             a = bpMerge32(prev, a, bpWireFix[fx]);
@@ -2339,7 +2416,7 @@ struct ScoreBpp9000
             c = bpMerge32(prev, c, bpWireFix[fx + 2]);
         }
         const __m256i code = bpCode32(a, b, c, permIn, eyeRev);
-        __m256i o = bpLook32(code, bpTabInt[i]);
+        __m256i o = bpLook32(code, bpTabInt[i / 4]);
         if (SHAPE == BP_L1 || SHAPE == BP_L2)
         {
             const __m256i clean = _mm256_and_si256(code, lowSix);
@@ -2353,32 +2430,34 @@ struct ScoreBpp9000
     }
 
     template<unsigned int SHAPE>
-    void bpShapeGroup32(const unsigned int (*prev)[2], unsigned int (*out)[2], unsigned int i0,
+    void bpShapeGroup32(const unsigned int (*prev)[2], unsigned int (*out)[2], unsigned long long i0, unsigned long long fx,
         __m256i permIn, __m256i permOut, __m256i eye, __m256i eyeRev, __m256i lowSix) const
     {
-        const __m256i o0 = bpShapeRow32<SHAPE>(prev, i0 + 0, permIn, eyeRev, lowSix);
-        const __m256i o1 = bpShapeRow32<SHAPE>(prev, i0 + 1, permIn, eyeRev, lowSix);
-        const __m256i o2 = bpShapeRow32<SHAPE>(prev, i0 + 2, permIn, eyeRev, lowSix);
-        const __m256i o3 = bpShapeRow32<SHAPE>(prev, i0 + 3, permIn, eyeRev, lowSix);
+        const __m256i o0 = bpShapeRow32<SHAPE>(prev, i0 + 0, fx, permIn, eyeRev, lowSix);
+        const __m256i o1 = bpShapeRow32<SHAPE>(prev, i0 + 1, fx + bpShapeFixes(SHAPE), permIn, eyeRev, lowSix);
+        const __m256i o2 = bpShapeRow32<SHAPE>(prev, i0 + 2, fx + 2 * bpShapeFixes(SHAPE), permIn, eyeRev, lowSix);
+        const __m256i o3 = bpShapeRow32<SHAPE>(prev, i0 + 3, fx + 3 * bpShapeFixes(SHAPE), permIn, eyeRev, lowSix);
         bpStore32(out, i0, o0, o1, o2, o3, permOut, eye);
     }
 
     template<unsigned int SHAPE>
-    void bpShapeRun32(const unsigned int (*prev)[2], unsigned int (*out)[2], unsigned int gBegin,
-        unsigned int gEnd, __m256i permIn, __m256i permOut, __m256i eye, __m256i eyeRev, __m256i lowSix) const
+    void bpShapeRun32(const unsigned int (*prev)[2], unsigned int (*out)[2], unsigned long long gBegin,
+        unsigned long long gEnd, __m256i permIn, __m256i permOut, __m256i eye, __m256i eyeRev, __m256i lowSix) const
     {
-        for (unsigned int g = gBegin; g < gEnd; ++g)
+        unsigned long long fx = bpRowFix[gBegin * 4] & 0xFFFF;
+        for (unsigned long long g = gBegin; g < gEnd; ++g)
         {
-            bpShapeGroup32<SHAPE>(prev, out, g * 4, permIn, permOut, eye, eyeRev, lowSix);
+            bpShapeGroup32<SHAPE>(prev, out, g * 4, fx, permIn, permOut, eye, eyeRev, lowSix);
+            fx += 4 * bpShapeFixes(SHAPE);
         }
     }
 
-    __m256i bpDirtyRow32(const unsigned int (*prev)[2], unsigned int i, __m256i permIn, __m256i eyeRev, __m256i lowSix) const
+    __m256i bpDirtyRow32(const unsigned int (*prev)[2], unsigned long long i, __m256i permIn, __m256i eyeRev, __m256i lowSix) const
     {
         const unsigned long long r = bpRec[i];
-        __m256i a = bpRow32(prev, (unsigned int)(r & 0xFFFF));
-        __m256i b = bpRow32(prev, (unsigned int)((r >> 16) & 0xFFFF));
-        __m256i c = bpRow32(prev, (unsigned int)((r >> 32) & 0xFFFF));
+        __m128i a = bpSrc032(prev, r);
+        __m128i b = bpSrc132(prev, r);
+        __m128i c = bpSrc232(prev, r);
         const unsigned int shape = bpRowShape[i];
         const unsigned int fx = bpRowFix[i] & 0xFFFF;
         const unsigned int count = bpRowFix[i] >> 16;
@@ -2402,7 +2481,7 @@ struct ScoreBpp9000
             }
         }
         const __m256i code = bpCode32(a, b, c, permIn, eyeRev);
-        __m256i o = bpLook32(code, bpTabInt[i]);
+        __m256i o = bpLook32(code, bpTabInt[i / 4]);
         if (shape >= BP_L1 && shape <= BP_LN)
         {
             const __m256i clean = _mm256_and_si256(code, lowSix);
@@ -2428,7 +2507,7 @@ struct ScoreBpp9000
         const __m256i eye = _mm256_set1_epi64x((long long)0x8040201008040201ULL);
         const __m256i eyeRev = _mm256_set1_epi64x((long long)0x0102040810204080ULL);
         const __m256i lowSix = _mm256_set1_epi8(0x3F);
-        const unsigned int cleanGroups = bpCleanGroups;
+        const unsigned long long cleanGroups = bpCleanGroups;
         const unsigned int numRuns = bpNumRuns;
         const unsigned int ic = intIdx[controlIndex];
         const unsigned int io = intIdx[outputIndex];
@@ -2443,14 +2522,14 @@ struct ScoreBpp9000
             }
             const unsigned int (*prev)[2] = bpState32[prevIdx];
             unsigned int (*out)[2] = bpState32[outIdx];
-            for (unsigned int g = 0; g < cleanGroups; ++g)
+            for (unsigned long long g = 0; g < cleanGroups; ++g)
             {
                 bpCleanGroup32(prev, out, g * 4, permIn, permOut, eye, eyeRev);
             }
             for (unsigned int k = 0; k < numRuns; ++k)
             {
-                const unsigned int gb = bpRunBegin[k];
-                const unsigned int ge = bpRunEnd[k];
+                const unsigned long long gb = bpRunBegin[k];
+                const unsigned long long ge = bpRunEnd[k];
                 switch (bpRunShape[k])
                 {
                 case BP_W1R0: bpShapeRun32<BP_W1R0>(prev, out, gb, ge, permIn, permOut, eye, eyeRev, lowSix); break;
@@ -2460,9 +2539,9 @@ struct ScoreBpp9000
                 case BP_L1: bpShapeRun32<BP_L1>(prev, out, gb, ge, permIn, permOut, eye, eyeRev, lowSix); break;
                 case BP_L2: bpShapeRun32<BP_L2>(prev, out, gb, ge, permIn, permOut, eye, eyeRev, lowSix); break;
                 default:
-                    for (unsigned int g = gb; g < ge; ++g)
+                    for (unsigned long long g = gb; g < ge; ++g)
                     {
-                        const unsigned int i0 = g * 4;
+                        const unsigned long long i0 = g * 4;
                         bpStore32(out, i0, bpDirtyRow32(prev, i0 + 0, permIn, eyeRev, lowSix), bpDirtyRow32(prev, i0 + 1, permIn, eyeRev, lowSix),
                             bpDirtyRow32(prev, i0 + 2, permIn, eyeRev, lowSix), bpDirtyRow32(prev, i0 + 3, permIn, eyeRev, lowSix), permOut, eye);
                     }

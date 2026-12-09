@@ -7,6 +7,7 @@ constexpr unsigned int contractCount = CONTRACT_STATE_PAGER_CONTRACT_COUNT;
 #endif
 
 #include "k12_digest_cache.h"
+#include "platform/file_io.h"
 
 #include <algorithm>
 #include <atomic>
@@ -19,6 +20,7 @@ constexpr unsigned int contractCount = CONTRACT_STATE_PAGER_CONTRACT_COUNT;
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -142,7 +144,7 @@ public:
                 if (!pager->protectBlock(blockIndex, true))
                 {
                     block.state.store(BlockState::Clean, std::memory_order_release);
-                    return false;
+                    return refuse("making the block writable");
                 }
             }
             return true;
@@ -165,6 +167,35 @@ public:
         }
         coldFaultLock.clear(std::memory_order_release);
         return success;
+    }
+
+    // true when the block holding this address is held as zero, which a reader can rely on without faulting the block in.
+    static bool isZeroBlockAt(const unsigned char* address)
+    {
+        ContractStatePager* pager = findPager((void*)address);
+        return pager && pager->blocks[pager->blockIndex((void*)address)].state.load(std::memory_order_acquire) == BlockState::Zero;
+    }
+
+    // what a fault at this address hit, for a crash report: the contract, the block and its state, and the step that refused the last fault.
+    static std::string describeFault(void* address)
+    {
+        ContractStatePager* pager = findPager(address);
+        if (!pager)
+        {
+            return "outside every paged contract state";
+        }
+
+        unsigned int contractIndex = 0;
+        while (allPagers[contractIndex].load(std::memory_order_acquire) != pager)
+        {
+            contractIndex++;
+        }
+        static const char* const stateNames[] = {"zero", "compressed", "clean", "dirty", "evicting"};
+        const size_t block = pager->blockIndex(address);
+        const char* state = stateNames[(size_t)pager->blocks[block].state.load(std::memory_order_acquire)];
+        const char* step = refusedStep.load(std::memory_order_acquire);
+        const std::string refusal = step ? std::string(step) + " with errno " + std::to_string(refusedError.load(std::memory_order_relaxed)) : "no recorded step";
+        return "state of contract " + std::to_string(contractIndex) + ", block " + std::to_string(block) + " (" + state + "), last refused at " + refusal;
     }
 
     static size_t tryEvictBlocks(size_t requiredSize = 0)
@@ -241,6 +272,9 @@ private:
     static inline std::atomic<size_t> residentBytes{0};
     static inline std::atomic<size_t> compressedBytes{0};
     static inline std::atomic_flag coldFaultLock = ATOMIC_FLAG_INIT;
+    // the step that refused the last fault and the errno it left, kept for the crash report.
+    static inline std::atomic<const char*> refusedStep{nullptr};
+    static inline std::atomic<int> refusedError{0};
     static inline std::once_flag pagerOnce;
     static inline size_t systemPageSize = 4096;
     static inline size_t sharedBlockSize = K12_chunkSize;
@@ -405,6 +439,13 @@ private:
         return nullptr;
     }
 
+    static bool refuse(const char* step)
+    {
+        refusedError.store(errno, std::memory_order_relaxed);
+        refusedStep.store(step, std::memory_order_release);
+        return false;
+    }
+
     size_t blockIndex(void* address) const
     {
         return ((uintptr_t)address - (uintptr_t)_state) / blockSize;
@@ -510,7 +551,7 @@ private:
             if (decompressedSize != (int)blockSize)
             {
                 releaseScratchBlock(scratch);
-                return false;
+                return refuse("decompressing the block");
             }
         }
 
@@ -563,7 +604,7 @@ private:
         void* mapping = mmap(nullptr, sharedBlockSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (mapping == MAP_FAILED)
         {
-            return false;
+            return refuse("mmap of a scratch block");
         }
         scratch.data = (unsigned char*)mapping;
         return true;
@@ -635,7 +676,7 @@ private:
 #else
         if (mprotect(scratch.data, sharedBlockSize, PROT_READ) != 0)
         {
-            return false;
+            return refuse("mprotect of a scratch block");
         }
 #ifdef __APPLE__
         mach_vm_address_t target = (mach_vm_address_t)address;
@@ -645,7 +686,7 @@ private:
             mach_task_self(), (mach_vm_address_t)scratch.data, TRUE, &currentProtection, &maximumProtection, VM_INHERIT_NONE);
         if (result != KERN_SUCCESS || target != (mach_vm_address_t)address)
         {
-            return false;
+            return refuse("mach_vm_remap into the state");
         }
         releaseScratchBlock(scratch);
         return true;
@@ -653,7 +694,7 @@ private:
         void* moved = mremap(scratch.data, sharedBlockSize, sharedBlockSize, MREMAP_MAYMOVE | MREMAP_FIXED, address);
         if (moved != address)
         {
-            return false;
+            return refuse("mremap into the state");
         }
         scratch = ScratchBlock();
         return true;
@@ -727,6 +768,7 @@ private:
             }
             std::call_once(bloscInitOnce, []() { blosc2_init(); });
             std::thread(pagerLoop).detach();
+            knownZeroBlock = isZeroBlockAt;
         });
     }
 
@@ -772,7 +814,7 @@ private:
 #else
         if (!writeByte(requestPipe[1]) || !readByte(responsePipe[0]))
         {
-            return false;
+            return refuse("the pager thread's pipe");
         }
 #endif
         return pagerRequest.success.load(std::memory_order_acquire);

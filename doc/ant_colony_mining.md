@@ -17,8 +17,8 @@ This document has two parts:
 ## Summary of changes - prediction phase
 
 Every epoch still starts as before (**training**): an identity is ranked by its best `(shift, error)`.
-Once enough computors have mastered the first frame, the epoch **switches**. From then on the network
-of an identity that has mastered the first frame itself **predicts**: for every coming hour it answers
+Once the first computor has qualified, the epoch **switches**. From then on the network
+of an identity that has qualified itself **predicts**: for every coming hour it answers
 "up" or "down" before the price of that hour exists, and the node counts the hours it got right. With
 enough counted hours the identity is ranked by its **accuracy**.
 
@@ -26,19 +26,19 @@ enough counted hours the identity is ranked by its **accuracy**.
 
 | Rule | Result | Section |
 |------|--------|---------|
-| An identity **qualifies** with an accepted solution at `shift >= 1`, or at shift 0 with `error <= BPP9000_PREDICTION_THRESHOLD` (3504). | only a qualified identity takes part in the prediction | 2.4a |
-| The epoch **switches** when `BPP9000_PREDICTION_SWITCH_COMPUTORS` (226) computors have qualified, unless 24 hours or less of the epoch are left. | without a switch the epoch stays in training | 2.4a |
-| After the switch the **last accepted** solution of an identity gives its answers, also when it is weaker than an earlier one. | the answers of every hour that is still open are replaced | 2.4a |
-| A solution answers hour `H` only if it is executed at least `BPP9000_PREDICTION_DEADLINE_SEC` (1800 s, 30 minutes) before `H`. | a later solution is valid but answers only the hours after `H` | 2.4a |
-| An identity with `BPP9000_PREDICTION_MIN_CORRECT` (12) correct hours is ranked by its **accuracy**: correct hours / counted hours. | it ranks above every identity that is not ranked by accuracy; those stay ranked as in training | 2.4a |
+| Only an accepted solution with `error <= BPP9000_PREDICTION_THRESHOLD` (8760, the whole frame, so every accepted solution) in its frame, at any shift, **answers**. An identity **qualifies** with its first one. | only a qualified identity takes part in the prediction | 2.4a |
+| The epoch **switches** when `BPP9000_PREDICTION_SWITCH_COMPUTORS` (1) computor has qualified, unless 24 hours or less of the epoch are left. | without a switch the epoch stays in training | 2.4a |
+| After the switch the **last accepted** solution of an identity that is within the threshold gives its answers, also when it is weaker than an earlier one. | the answers of every hour that is still open are replaced | 2.4a |
+| A solution answers hour `H` only if it is executed more than `BPP9000_PREDICTION_DEADLINE_SEC` (3600 s, 60 minutes) before `H`: for 11:00, at 09:59:59.999 at the latest. | a later solution is valid but answers only the hours after `H` | 2.4a |
+| An identity with `BPP9000_PREDICTION_MIN_CORRECT` (50) correct hours is ranked by its **accuracy**: correct hours / counted hours. | it ranks above every identity that is not ranked by accuracy; those stay ranked as in training | 2.4a |
 
 **What a miner or pool has to change**
 
 - Nothing in the solution, the scoring, the transaction or the deposit.
 - Read the phase with `REQUEST_PREDICTION_PHASE` (82 / 83) and the state of an identity with
   `REQUEST_PREDICTION_IDENTITY` (84 / 85) (sections 2.7f, 2.7g).
-- After the switch, publish a solution only if its network is the one meant to predict: every accepted
-  solution of the identity replaces its answers for the open hours.
+- After the switch, every accepted solution within the prediction threshold replaces the identity's
+  answers for the open hours. Publish such a solution only if its network is the one meant to predict.
 - A network's answers are fixed when the network is created. Compute them before publishing
   (section 2.4a).
 
@@ -48,6 +48,8 @@ enough counted hours the identity is ranked by its **accuracy**.
   `REQUEST_PREDICTION_IDENTITY` / `RESPOND_PREDICTION_IDENTITY` (84 / 85) (sections 2.7f, 2.7g, 2.8).
 - New operator command `SPECIAL_COMMAND_GET_PREDICTION_RANKING` (21): the prediction state of every
   qualified identity in one reply (sections 2.7h, 2.8).
+- New operator command `SPECIAL_COMMAND_GET_MINING_SCORE_WITH_PREDICTION_RANKING` (22): the mining score
+  ranking with the prediction state of every miner in one reply (sections 2.7i, 2.8).
 - Three event log messages for the switch, the answers and the result of each hour (section 2.4a).
 - No new node file: the prediction state is saved with the node state in the snapshot (Part 3).
 
@@ -182,8 +184,8 @@ parent that cleared it.
 At epoch end the node ranks every identity by its **single best** `(shift, error)` and **harvests the top 676**
 (the number of computors).
 
-**Prediction phase (bpp9000).** That ranking holds while the epoch is in training. When 226 computors
-have mastered the first frame, the epoch switches and the networks start to predict the coming hours.
+**Prediction phase (bpp9000).** That ranking holds while the epoch is in training. When the first computor
+has qualified, the epoch switches and the networks start to predict the coming hours.
 An identity with enough counted hours is then ranked first by its accuracy (correct hours / counted
 hours), and its best `(shift, error)` only breaks ties. All other identities stay ranked as in training,
 below those. Section 2.4a has the rules.
@@ -393,11 +395,12 @@ An epoch has two phases. It starts in **training**, where an identity is ranked 
 rules of section 2.4 are the same in both phases.
 
 **Qualifying.** An identity qualifies with a solution that is accepted, has a matching claimed score,
-and has `shift >= 1`, or `error <= BPP9000_PREDICTION_THRESHOLD` at shift 0. Computors and candidates
-can qualify.
+and has `error <= BPP9000_PREDICTION_THRESHOLD` in its own frame, at any shift. The threshold is 8760,
+the whole frame, so every such solution qualifies its identity. Computors and candidates can qualify.
 
-**The switch.** The epoch switches in the tick in which the 226th current computor qualifies
-(`BPP9000_PREDICTION_SWITCH_COMPUTORS`); candidates do not count for this number. It does not switch
+**The switch.** The epoch switches in the tick in which the first current computor qualifies
+(`BPP9000_PREDICTION_SWITCH_COMPUTORS` = 1); a candidate that qualifies earlier does not switch it. Every
+identity is counted from its own qualification on, so there is no waiting for other identities. It does not switch
 when 24 hours or less of the epoch are left (`BPP9000_PREDICTION_SWITCH_CLOSE_HOURS`); the epoch then
 ends in training. There is one switch per epoch, and the next epoch starts in training again.
 
@@ -418,7 +421,7 @@ network. After the switch every accepted solution of the identity with a matchin
 replaces them, also a weaker one, and also a `ValidNotStored` one. An identity that publishes nothing
 keeps the answers it has.
 
-**The deadline.** A solution answers hour `H` only if the tick that executes it has a time not later
+**The deadline.** A solution answers hour `H` only if the tick that executes it has a time earlier
 than `H` minus `BPP9000_PREDICTION_DEADLINE_SEC`. That time is the later of the tick's own time and
 the timestamp in the tick's `TickData`. A solution executed later is still valid; it keeps the answer
 the identity already has for `H` and replaces only the answers of the later hours. After its deadline
@@ -429,7 +432,7 @@ and the identity has qualified. When the price of `H` is stored (section 2.3a), 
 takes part gets one more counted hour, and one more correct hour if its answer equals the target of
 `H`. A filled hour (no price of its own) is counted for nobody.
 
-**Ranking.** An identity is **ranked by accuracy** once it has `BPP9000_PREDICTION_MIN_CORRECT` (12)
+**Ranking.** An identity is **ranked by accuracy** once it has `BPP9000_PREDICTION_MIN_CORRECT` (50)
 correct hours, however many hours were counted for it. Once ranked by accuracy it stays so for the rest of
 the epoch. Its accuracy is its correct hours divided by its counted hours. The order of the ranking is:
 
@@ -439,25 +442,29 @@ the epoch. Its accuracy is its correct hours divided by its counted hours. The o
 
 ```
 counted hours   correct   ranked by accuracy
-     11           11      no    fewer than 12 correct hours
-     12           12      yes   100%
-     13           12      yes   92.3%
-     24           11      no    fewer than 12 correct hours
-     24           18      yes   75%, behind 27 of 36 (same accuracy, more counted hours)
+     49           49      no    fewer than 50 correct hours
+     50           50      yes   100%
+     51           50      yes   98.0%
+    100           49      no    fewer than 50 correct hours
+     72           54      yes   75%, behind 81 of 108 (same accuracy, more counted hours)
 ```
 
-Accuracies are compared exactly: 18 of 24 equals 27 of 36. A new solution does not change the accuracy
+Accuracies are compared exactly: 54 of 72 equals 81 of 108. A new solution does not change the accuracy
 of its identity; it only changes the answers for the hours that are still open. Seats are given from
 the ranking as before.
 
 ```
-example with the deadline at 30 minutes, predicted hour 16:00 UTC
+example with the deadline at 60 minutes, predicted hour 16:00 UTC
 
-15:00      price that the target of 16:00 is compared with
-15:30:00   deadline: last time a solution can still answer 16:00
-16:00      the predicted price
-~16:05     the 16:00 price is stored; every identity that takes part gets the hour as correct or wrong
+14:59:59.999   last time a solution can still answer 16:00
+15:00:00.000   deadline: 16:00 is closed; price that the target of 16:00 is compared with
+~15:05         the 15:00 price is stored (section 2.3a)
+16:00          the predicted price
+~16:05         the 16:00 price is stored; every identity that takes part gets the hour as correct or wrong
 ```
+
+The whole move from 15:00 to 16:00 happens after the deadline. A solution that answers 16:00 is
+executed before the 15:00 price is stored, so it is graded on the prices up to 14:00 at most.
 
 **Consensus.** The prediction state is folded into `resourceTestingDigest` in the switch tick and
 after every counted hour. A node that switches or counts differently differs from the network in its
@@ -472,7 +479,7 @@ vote of that tick.
 | `PRED_RES` | the tick the price of an hour is stored | `hour`, `target` (0 down, 1 up, 2 = no price, the hour counts for nobody) |
 
 **For a miner.** Read the phase (section 2.7f). Before the switch nothing changes. After the switch
-and once the identity has qualified, every accepted solution becomes the identity's predictor, so
+and once the identity has qualified, every accepted solution within the threshold becomes the identity's predictor, so
 publish only a network whose answers you want, and publish it well before the deadline of the next
 hour. `threshold` and `deadlineSeconds` in the phase reply are the values the node uses. `hours` and
 `correct` in the identity reply (section 2.7g) are the two numbers the accuracy is made of.
@@ -593,6 +600,9 @@ Operator signing: the request payload is followed by a **64-byte signature** ove
 verified against the node's configured **operator public key**. This lets a pool route and filter its
 own miners' reads while keeping untrusted parties from spamming the node. There is no monotonic nonce -
 replaying a read only costs a duplicate answer.
+
+The two rankings (h) and (i) are not request/response pairs but operator special commands, which carry the
+operator nonce of every special command.
 
 ```
 digest    = K12(requestPayload)
@@ -828,6 +838,43 @@ attempts and correct hours, as the ranking does each time an hour is counted. Wi
 mining score ranking (the computors, then the candidates) an identity with a `predictionKey` other than
 `0xFFFFFFFF` is ranked before every identity without one.
 
+**(i) Mining score ranking with prediction** - special command
+`SPECIAL_COMMAND_GET_MINING_SCORE_WITH_PREDICTION_RANKING` (22). **Operator.**
+
+The request is a `SpecialCommand` (message type 255) signed by the operator, with the command number 22.
+The reply `SpecialCommandGetMiningScoreWithPredictionRanking` holds one entry for every miner of the
+ranking, in ranking order: the first 676 entries are the computors of the epoch, the entries after them the
+candidates, and each of the two groups is ranked on its own.
+
+```
+unsigned long long everIncreasingNonceAndCommandType;
+unsigned int  switchTick;           // 0 = training; else the tick the epoch switched in
+unsigned int  minCorrect;           // correct hours a miner needs to be ranked by its prediction accuracy
+unsigned int  numberOfQualified;    // identities that have qualified, with or without an entry here
+unsigned int  numberOfEntries;
+// numberOfEntries times (52 bytes each):
+m256i         publicKey;
+unsigned int  score;                // best network: ((0xFFFF - shift) << 16) | error; 0xFFFFFFFF = no solution
+unsigned int  predictionKey;        // 0xFFFFFFFF = ranked by its training score; else its prediction key
+unsigned int  firstHour;            // 0 = not qualified; else the first hour its answers can count for
+unsigned int  hours;                // attempts: hours counted for the miner
+unsigned int  correct;              // how many of them were correct
+```
+
+Each entry is a row of the mining score ranking (special command 14) with the prediction state that the
+prediction ranking (special command 21) holds for that identity; both commands stay available. The ranking
+holds at most 8192 rows, 676 of them computors. An identity that has qualified but has no row is counted in
+`numberOfQualified` and appears only in command 21. No hour before the switch is counted, so `firstHour`
+of an identity that qualified earlier lies before its first counted hour.
+
+`predictionKey` is the key the ranking holds for the miner. The order, the score and the key are read
+together, the prediction state of all identities right after in one read, which also gives
+`numberOfQualified`. A row without a solution (`score` 0xFFFFFFFF) has no prediction state: its
+`firstHour`, `hours` and `correct` are 0. The prediction fields are never older than the row but can be
+newer: in the tick of a counted hour `hours` and `correct` can be one hour ahead of `predictionKey`, and in
+the tick of an identity's first answering solution `firstHour` can be set while `score` is still that of an
+earlier solution.
+
 ### 2.8 Network message + transaction types
 
 | Type | Value | Signed | Direction |
@@ -842,6 +889,7 @@ mining score ranking (the computors, then the candidates) an identity with a `pr
 | `REQUEST_PREDICTION_PHASE` / `RESPOND_PREDICTION_PHASE` | `82` / `83` | public | read the phase of the epoch |
 | `REQUEST_PREDICTION_IDENTITY` / `RESPOND_PREDICTION_IDENTITY` | `84` / `85` | public | read the prediction state of one identity |
 | `SPECIAL_COMMAND` with command `SPECIAL_COMMAND_GET_PREDICTION_RANKING` | `255`, command `21` | operator | read the prediction state of every qualified identity |
+| `SPECIAL_COMMAND` with command `SPECIAL_COMMAND_GET_MINING_SCORE_WITH_PREDICTION_RANKING` | `255`, command `22` | operator | read the mining score ranking with the prediction state of every miner |
 
 ## Part 3 - Node files
 

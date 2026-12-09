@@ -20,7 +20,10 @@
 
 #ifndef _WIN32
 #include <csignal>
+#include <csetjmp>
+#include <fstream>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -98,6 +101,18 @@ std::array<unsigned char, 32> pagerHash(ManagedState& state)
     EXPECT_EQ(state.pager->getHashAndProtect(hash.data(), hash.size()), 0);
     return hash;
 }
+
+#ifdef __linux__
+sigjmp_buf refusedFaultJump;
+
+void refusedFaultHandler(int, siginfo_t* info, void*)
+{
+    if (!ContractStatePager::handleFault(info->si_addr))
+    {
+        siglongjmp(refusedFaultJump, 1);
+    }
+}
+#endif
 
 void trimAllResidentState()
 {
@@ -199,6 +214,82 @@ TEST(ContractStatePagerTest, ConcurrentColdFaultsAreSerializedWithoutCorruption)
 
     EXPECT_EQ(pagerHash(state), canonicalHash(state.data, size));
 }
+
+#ifdef __linux__
+TEST(ContractStatePagerTest, SaveSeeksOverZeroBlocksWithoutRestoringThem)
+{
+    const size_t size = 8 * 65536 + 37;
+    ManagedState state(size);
+    const size_t blockSize = state.pager->getBlockSize();
+
+    std::vector<unsigned char> expected(size, 0);
+    for (const size_t block : {(size_t)2, (size_t)5})
+    {
+        std::memset(state.data + block * blockSize, 0xA5, blockSize);
+        std::memset(expected.data() + block * blockSize, 0xA5, blockSize);
+    }
+    state.data[size - 1] = 0x11;
+    expected[size - 1] = 0x11;
+    const size_t residentBefore = ContractStatePager::getResidentBytes();
+    EXPECT_TRUE(ContractStatePager::isZeroBlockAt(state.data));
+    EXPECT_FALSE(ContractStatePager::isZeroBlockAt(state.data + 2 * blockSize));
+    EXPECT_FALSE(ContractStatePager::isZeroBlockAt(expected.data()));
+
+    FILE* file = tmpfile();
+    ASSERT_NE(file, nullptr);
+    bool endsWithHole = false;
+    ASSERT_TRUE(writeToHostFile(file, state.data, size, endsWithHole));
+    ASSERT_EQ(fflush(file), 0);
+
+    // a zero block that was read to be saved would have been restored, and would count as resident now.
+    EXPECT_EQ(ContractStatePager::getResidentBytes(), residentBefore);
+
+    std::vector<unsigned char> saved(size, 0xFF);
+    ASSERT_EQ(pread(fileno(file), saved.data(), size, 0), (ssize_t)size);
+    EXPECT_EQ(saved, expected);
+    fclose(file);
+}
+#endif
+
+TEST(ContractStatePagerTest, FaultDescriptionNamesTheContractAndBlock)
+{
+    ManagedState state(4 * K12_chunkSize);
+    unsigned char outside = 0;
+
+    EXPECT_EQ(ContractStatePager::describeFault(&outside), "outside every paged contract state");
+    EXPECT_EQ(ContractStatePager::describeFault(state.data + state.pager->getBlockSize()).rfind("state of contract 0, block 1 (zero)", 0), 0u);
+}
+
+#ifdef __linux__
+TEST(ContractStatePagerTest, RefusedFaultRecordsTheStepAndErrno)
+{
+    ManagedState state(4 * K12_chunkSize);
+    struct sigaction refusing{};
+    struct sigaction previous{};
+    refusing.sa_sigaction = refusedFaultHandler;
+    refusing.sa_flags = SA_SIGINFO;
+    ASSERT_EQ(sigaction(SIGSEGV, &refusing, &previous), 0);
+
+    // with the address space capped at what is mapped now, the scratch block a restore maps first cannot be had.
+    unsigned long long mappedPages = 0;
+    std::ifstream("/proc/self/statm") >> mappedPages;
+    struct rlimit uncapped{};
+    ASSERT_EQ(getrlimit(RLIMIT_AS, &uncapped), 0);
+    struct rlimit capped = uncapped;
+    capped.rlim_cur = mappedPages * (unsigned long long)sysconf(_SC_PAGESIZE);
+
+    if (sigsetjmp(refusedFaultJump, 1) == 0)
+    {
+        setrlimit(RLIMIT_AS, &capped);
+        volatile unsigned char value = state.data[0];
+        (void)value;
+    }
+    setrlimit(RLIMIT_AS, &uncapped);
+    ASSERT_EQ(sigaction(SIGSEGV, &previous, nullptr), 0);
+
+    EXPECT_EQ(ContractStatePager::describeFault(state.data), "state of contract 0, block 0 (zero), last refused at mmap of a scratch block with errno 12");
+}
+#endif
 
 TEST(ContractStatePagerTest, EvictionReleasesNativePages)
 {
