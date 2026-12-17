@@ -22,6 +22,10 @@
 
 static void eagerFetchMissingTransactions(const TickData& tickData)
 {
+    // While catching up, the main loop requests them, once and from one peer.
+    if (CatchupRequests::gActive.load(std::memory_order_relaxed))
+        return;
+
     const unsigned int tick = tickData.tick;
     const unsigned int tickIndex = ts.tickToIndexCurrentEpoch(tick);
     const auto* txOffsets = ts.tickTransactionOffsets.getByTickIndex(tickIndex);

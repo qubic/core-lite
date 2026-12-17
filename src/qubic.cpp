@@ -240,6 +240,7 @@ TickStorage::TransactionsDigestAccess TickStorage::transactionsDigestAccess;
 
 #define CONTRACT_STATES_DEPTH 10 // Is derived from MAX_NUMBER_OF_CONTRACTS (=N)
 #define TICK_REQUESTING_PERIOD 500ULL
+#define CATCHUP_REQUESTING_PERIOD 100ULL
 #define MAX_NUMBER_EPOCH 1000ULL
 #if defined(TESTNET) && defined(TESTNET_LITE_RAM)
 #define NUMBER_OF_MINER_SOLUTION_FLAGS 0x10000000 // 16 MB bitmap — LITE testnet
@@ -11872,6 +11873,7 @@ static void tickForkChildPromote(unsigned int strictUntilTick)
         peers[i].receiveData.FragmentTable[0].FragmentBuffer = peers[i].receiveBuffer;
     }
     PeerReaper::resetForChildPromote();
+    CatchupRequests::reset();
     if (gAsyncFileIO)
     {
         gAsyncFileIO->reinitForChildPromote();
@@ -12483,7 +12485,27 @@ EFI_STATUS efi_main(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* systemTable)
                     }
                 }
 
+#if USE_FUTURE_TICK_PREFETCH
+                {
+                    // Behind on AUX: request each missing piece once instead of the periodic fan-out below.
+                    static unsigned long long catchupRequestTick = 0;
+                    if (curTimeTick - catchupRequestTick >= CATCHUP_REQUESTING_PERIOD * frequency / 1000)
+                    {
+                        catchupRequestTick = curTimeTick;
+                        const unsigned int prefetchDepth = opt_future_tick_prefetch::computePrefetchDepth();
+                        const bool isCatchingUp = !isMainMode() && !epochTransitionState && prefetchDepth > 2
+                            && ts.tickInCurrentEpochStorage(system.tick + 1);
+                        CatchupRequests::gActive.store(isCatchingUp, std::memory_order_relaxed);
+                        if (isCatchingUp)
+                        {
+                            opt_future_tick_prefetch::requestMissingData(prefetchDepth, opt_future_tick_prefetch::estimateNetworkTip());
+                        }
+                    }
+                }
+#endif
+
                 if (curTimeTick - tickRequestingTick >= TICK_REQUESTING_PERIOD * frequency / 1000
+                    && !CatchupRequests::gActive.load(std::memory_order_relaxed)
                     && ts.tickInCurrentEpochStorage(system.tick + 1)
                     && !epochTransitionState)
                 {
@@ -12537,7 +12559,8 @@ EFI_STATUS efi_main(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* systemTable)
                     futureTickRequestingIndicator = gFutureTickTotalNumberOfComputors;
 
 #if USE_FUTURE_TICK_PREFETCH
-                    const unsigned int prefetchDepth = opt_future_tick_prefetch::computePrefetchDepth();
+                    // An AUX node that is further behind leaves this to requestMissingData().
+                    const unsigned int prefetchDepth = isMainMode() ? opt_future_tick_prefetch::computePrefetchDepth() : 2;
 #endif
 
                     ts.tickData.acquireLock();
