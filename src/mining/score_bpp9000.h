@@ -6,6 +6,7 @@
 #include "rating.h"
 #include "task_file.h"
 #include "trit_pack.h"
+#include "extensions/bpp9000_lane_walk.h"
 
 namespace score_engine
 {
@@ -2337,9 +2338,21 @@ struct ScoreBpp9000
         return best;
     }
 
+    // The lane walk's tables start on a cache line, the engine itself is only 8-byte aligned.
+    using LaneWalk = Bpp9000LaneWalk<Params>;
+    unsigned char laneWalkStore[sizeof(LaneWalk) + 64];
+
     // A canonical L takes the mutation-parallel walk, anything else the neuron-parallel one.
     Rating computeScoreFromCurrent(unsigned int L, unsigned long long K)
     {
+        if constexpr (LaneWalk::supported)
+        {
+            if (L >= 1 && L <= BPP9000_MAX_CHANGES_PER_STEP)
+            {
+                LaneWalk* walk = (LaneWalk*)(((unsigned long long)laneWalkStore + 63) & ~63ULL);
+                return walk->run(*this, L, K);
+            }
+        }
         buildGatherControls();
         buildTableArea();
         if (L >= 1 && L <= BPP9000_MAX_CHANGES_PER_STEP)

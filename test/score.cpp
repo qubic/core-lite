@@ -25,6 +25,7 @@
 #include <cstring>
 #include <chrono>
 #include <atomic>
+#include <random>
 #include <iostream>
 #include <cstddef>
 
@@ -1835,6 +1836,100 @@ TEST(TestQubicScoreFunction, Bpp9000ShiftLimitMatchesReference)
         5).isValid());
     EXPECT_FALSE(engine->parentRating.isValid());
     EXPECT_EQ(engine->parentRating.shift, 0u);
+}
+
+template<unsigned long long population, unsigned long long maxTicks>
+using WalkConfig = score_engine::Bpp9000Params<
+    BPP9000_NUMBER_OF_INPUT_NEURONS, BPP9000_NUMBER_OF_OUTPUT_NEURONS, BPP9000_SEQUENCE_LENGTH,
+    BPP9000_WINDOW_WIDTH, maxTicks, BPP9000_NUMBER_OF_NEIGHBORS,
+    population, 60, BPP9000_SOLUTION_THRESHOLD_DEFAULT, BPP9000_SHIFT_CAP>;
+
+// Walks from random parents, parents stuck in short loops and parents with a one-valued output, on targets that
+// keep the first frame and on targets that slide it. Returns how many differ from the reference.
+template<typename Cfg>
+static unsigned int countWalksOffReference(unsigned int numberOfWalks)
+{
+    using Engine = score_engine::ScoreBpp9000<Cfg>;
+    using Ref = score_bpp9000_reference::Miner<Cfg>;
+
+    std::vector<m256i> seeds;
+    std::vector<m256i> pubkeys;
+    std::vector<m256i> nonces;
+    loadSamples(seeds, pubkeys, nonces, 1);
+    std::vector<unsigned char> pool;
+    generatePool(seeds[0], pool);
+
+    std::atomic<unsigned int> mismatches{ 0 };
+    runWorkers(workerThreadCount(numberOfWalks), [&](unsigned int threadIdx, unsigned int numThreads)
+    {
+        std::vector<unsigned char> targets(Cfg::sequenceLength, 0);
+        const std::vector<unsigned char> inputs(Cfg::sequenceLength * Cfg::numberOfInputNeurons, 0);
+        std::vector<unsigned char> data(score_task_file::dataBytes((unsigned int)Cfg::numberOfInputNeurons,
+            (unsigned int)Cfg::numberOfOutputNeurons, Cfg::sequenceLength));
+        score_task_file::packDataBlock((unsigned int)Cfg::numberOfInputNeurons, (unsigned int)Cfg::numberOfOutputNeurons,
+            Cfg::sequenceLength, inputs.data(), targets.data(), data.data());
+        auto engine = makeEngine<Cfg>(nullptr, data.data());
+        auto ref = std::make_unique<Ref>();
+        ref->initialize(seeds[0].m256i_u8);
+        ref->loadTaskFromMemory(nullptr, data.data());
+        auto parent = std::make_unique<typename Engine::ANN>();
+        auto engineAnn = std::make_unique<typename Engine::ANN>();
+        auto refAnn = std::make_unique<typename Engine::ANN>();
+
+        for (unsigned int walk = threadIdx; walk < numberOfWalks; walk += numThreads)
+        {
+            std::mt19937_64 random(walk);
+            m256i pk = makePubkey(61);
+            pk.m256i_u64[1] = random();
+            engine->deriveRootANN(pk.m256i_u8, pool.data(), *parent);
+            const unsigned int parentKind = walk % 3;
+            if (parentKind == 1)
+            {
+                setOutputAlternatingZero<Cfg>(*parent);
+            }
+            else if (parentKind == 2)
+            {
+                for (unsigned long long i = 0; i < Cfg::populationThreshold * Cfg::numberOfNeighbors; ++i)
+                {
+                    parent->neighbor[i] &= 15;
+                }
+            }
+
+            const unsigned int onesPercent = (walk / 3 % 3 == 0) ? 50 : ((walk / 3 % 3 == 1) ? 30 : 0);
+            const unsigned long long limit = (walk / 9 % 2 == 0) ? Cfg::shiftCap : random() % 5;
+            for (unsigned long long t = 0; t < Cfg::sequenceLength; ++t)
+            {
+                targets[t] = (random() % 100 < onesPercent) ? 1 : 0;
+            }
+            engine->loadTaskTargets(targets.data(), targets.size());
+            memcpy(ref->targetOutputs, targets.data(), targets.size());
+
+            const unsigned char L = (unsigned char)(1 + random() % 10);
+            const unsigned char K = (unsigned char)(random() % (Cfg::numberOfMutations + 1));
+            const m256i nonce = makeAntNonce(L, K, (unsigned char)walk);
+            const m256i anchor = makePubkey(62);
+            const score_engine::Rating eng = engine->computeScoreFromParent(*parent, 0, pk.m256i_u8, nonce.m256i_u8,
+                anchor.m256i_u8, pool.data(), limit);
+            engine->getBestANN(*engineAnn);
+            const score_engine::Rating r = referenceScoreFromParent<Cfg>(*ref, *parent, 0, limit, pk, nonce, anchor, *refAnn);
+            if (eng.error != r.error || eng.shift != r.shift || engine->parentRating.error != ref->parentRating.error
+                || engine->parentRating.shift != ref->parentRating.shift || memcmp(engineAnn.get(), refAnn.get(), sizeof(*refAnn)) != 0)
+            {
+                ++mismatches;
+                printf("walk %u differs: L %u K %u limit %llu, error %u / %u, shift %u / %u\n", walk, L, K, limit, eng.error, r.error,
+                    eng.shift, r.shift);
+            }
+        }
+    });
+    return mismatches;
+}
+
+TEST(TestQubicScoreFunction, Bpp9000SmallPopulationWalksMatchReference)
+{
+    constexpr unsigned int numberOfWalks = 36;
+    EXPECT_EQ((countWalksOffReference<WalkConfig<128, BPP9000_MAX_NUMBER_OF_TICKS>>(numberOfWalks)), 0u);
+    EXPECT_EQ((countWalksOffReference<WalkConfig<128, 2 * BPP9000_WINDOW_WIDTH + 3>>(numberOfWalks)), 0u);
+    EXPECT_EQ((countWalksOffReference<WalkConfig<64, 2 * BPP9000_WINDOW_WIDTH + 3>>(numberOfWalks)), 0u);
 }
 
 // A parent that stops before the limit, and a parent whose shift is the limit.
