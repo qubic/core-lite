@@ -774,6 +774,26 @@ TEST(TestCoreAssets, IssueAssetRejectsIssuerCollidingInLow192Bits)
     test.checkAssetsConsistency();
 }
 
+// A 7-letter name has no terminator. The long non-zero run behind it makes any read past the name smash the stack.
+TEST(TestCoreAssets, IssueAssetWithSevenLetterNameIgnoresFollowingBytes)
+{
+    AssetsTest test;
+    test.clearUniverse();
+
+    char nameAndFollowingBytes[1024];
+    memset(nameAndFollowingBytes, 'X', sizeof(nameAndFollowingBytes) - 1);
+    nameAndFollowingBytes[sizeof(nameAndFollowingBytes) - 1] = 0;
+    memcpy(nameAndFollowingBytes, "ABCDEFG", 7);
+    int issuanceIdx, ownershipIdx, possessionIdx;
+
+    EXPECT_EQ(issueAsset(m256i(1, 2, 3, 4), nameAndFollowingBytes, 0, CONTRACT_ASSET_UNIT_OF_MEASUREMENT, 1000, QX_CONTRACT_INDEX, &issuanceIdx, &ownershipIdx, &possessionIdx), 1000);
+    EXPECT_EQ(memcmp(assets[issuanceIdx].varStruct.issuance.name, "ABCDEFG", 7), 0);
+    EXPECT_EQ(assets[ownershipIdx].varStruct.ownership.managingContractIndex, QX_CONTRACT_INDEX);
+    EXPECT_EQ(assets[possessionIdx].varStruct.possession.managingContractIndex, QX_CONTRACT_INDEX);
+
+    test.checkAssetsConsistency();
+}
+
 
 
 

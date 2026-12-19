@@ -130,6 +130,18 @@ RPC_ROUTE("GET", "/running-ids")
     return jsonResp(json);
 }
 
+RPC_ROUTE("GET", "/instruction-set")
+{
+    (void)req;
+    Json::Value json;
+#ifdef __AVX512F__
+    json["instructionSet"] = "avx512";
+#else
+    json["instructionSet"] = "avx2";
+#endif
+    return jsonResp(json);
+}
+
 RPC_ROUTE("GET", "/latest-created-tick-info")
 {
     (void)req;

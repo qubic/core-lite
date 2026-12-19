@@ -66,6 +66,7 @@ add_executable(
 		trit_pack.cpp
 		custom_qubic_mining_storage.cpp
 		fast_tx_window.cpp
+		catchup_requests.cpp
    		file_io.cpp
    		fourq.cpp
    		kangaroo_twelve.cpp

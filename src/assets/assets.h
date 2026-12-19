@@ -201,9 +201,9 @@ static long long issueAsset(const m256i& issuerPublicKey, const char __name[7], 
 {
     PROFILE_SCOPE();
 
-    // Some compilers do not guarantee that "TOKEN" is padded with char[7] + null terminator
+    // A literal like "TOKEN" is shorter than 7 bytes and a 7-letter name has no terminator, so stop at whichever comes first.
     char name[8] = {0};
-    strcpy(name, __name);
+    strncpy(name, __name, 7);
 
     *issuanceIndex = issuerPublicKey.m256i_u32[0] & (ASSETS_CAPACITY - 1);
 

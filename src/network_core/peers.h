@@ -17,6 +17,7 @@
 #include "network_messages/common_response.h"
 
 #include "optimizations/opt_catchup_rx_filter.h"
+#include "optimizations/opt_catchup_requests.h"
 
 #include "tcp4.h"
 #include "kangaroo_twelve.h"
@@ -208,6 +209,7 @@ typedef struct
 } PublicPeer;
 
 static Peer peers[NUMBER_OF_OUTGOING_CONNECTIONS + NUMBER_OF_INCOMING_CONNECTIONS];
+static_assert(sizeof(peers) / sizeof(peers[0]) <= CatchupRequests::MAX_PEERS);
 static volatile long long numberOfReceivedBytes = 0, prevNumberOfReceivedBytes = 0;
 static volatile long long numberOfTransmittedBytes = 0, prevNumberOfTransmittedBytes = 0;
 static int numberOfAcceptedIncommingConnection = 0;
@@ -316,6 +318,7 @@ static void closePeer(Peer* peer, int closeGracefullyRetries = 0, unsigned int d
         {
             peer->isClosing = TRUE;
             PeerDisc::note(discReason, (unsigned int)(peer - peers));
+            CatchupRequests::onPeerClosed((unsigned int)(peer - peers));
             if (peer->isOracleMachineNode())
             {
                 // Track close time for OM nodes to enable reconnection cooldown
@@ -1194,6 +1197,8 @@ static void processReceivedData(unsigned int i, unsigned int salt)
                         {
                             break;
                         }
+
+                        CatchupRequests::onPacket(i, requestResponseHeader, requestQueueElementHead, __rdtsc(), frequency);
 
                         // Catch-up: under queue pressure, shed far-future votes before hashing and queueing them.
                         if (CatchupRxFilter::shouldDrop(requestResponseHeader, (unsigned short)(requestQueueElementHead - requestQueueElementTail)))
