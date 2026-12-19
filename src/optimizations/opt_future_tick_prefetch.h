@@ -158,24 +158,34 @@ static bool sendCatchupRequest(CatchupRequests::Kind kind, RequestResponseHeader
     return true;
 }
 
-// Next tick only: true if the stored tick data is the one the quorum voted for. Caller must hold the ts.tickData lock.
-static bool isNextTickDataConfirmed(const TickData& tickData)
+// Tick data is hashed and scanned in this copy, to hold the ts.tickData lock for the copy only. Main thread only.
+static TickData tickDataCopy;
+
+static void copyStoredTickData(unsigned int tick)
+{
+    ts.tickData.acquireLock();
+    copyMem(&tickDataCopy, &ts.tickData[tick - system.initialTick], sizeof(TickData));
+    ts.tickData.releaseLock();
+}
+
+// Next tick only: true if the stored tick data is the one the quorum voted for.
+static bool isNextTickDataConfirmed(unsigned int tick, const m256i& target)
 {
     static unsigned int confirmedTick = 0;
     static m256i confirmedDigest = m256i::zero();
 
-    const m256i target = targetNextTickDataDigest;
-    if (confirmedTick == tickData.tick && confirmedDigest == target)
+    if (confirmedTick == tick && confirmedDigest == target)
     {
         return true;
     }
+    copyStoredTickData(tick);
     m256i digest;
-    KangarooTwelve(&tickData, sizeof(TickData), &digest, sizeof(digest));
+    KangarooTwelve(&tickDataCopy, sizeof(TickData), &digest, sizeof(digest));
     if (digest != target)
     {
         return false;
     }
-    confirmedTick = tickData.tick;
+    confirmedTick = tick;
     confirmedDigest = target;
     return true;
 }
@@ -231,18 +241,19 @@ static void requestMissingData(unsigned int prefetchDepth, unsigned int networkT
         {
             bool isTickDataNeeded = false;
             ts.tickData.acquireLock();
-            const TickData& tickData = ts.tickData[tick - system.initialTick];
-            isTickDataStored = tickData.epoch == epoch;
+            const unsigned short storedEpoch = ts.tickData[tick - system.initialTick].epoch;
+            ts.tickData.releaseLock();
+            isTickDataStored = storedEpoch == epoch;
             if (d == 1 && targetNextTickDataDigestIsKnown)
             {
-                isTickDataNeeded = !isZero(targetNextTickDataDigest) && tickData.epoch != INVALIDATED_TICK_DATA
-                    && !(isTickDataStored && isNextTickDataConfirmed(tickData));
+                const m256i target = targetNextTickDataDigest;
+                isTickDataNeeded = !isZero(target) && storedEpoch != INVALIDATED_TICK_DATA
+                    && !(isTickDataStored && isNextTickDataConfirmed(tick, target));
             }
             else
             {
-                isTickDataNeeded = !isTickDataStored && tickData.epoch != INVALIDATED_TICK_DATA;
+                isTickDataNeeded = !isTickDataStored && storedEpoch != INVALIDATED_TICK_DATA;
             }
-            ts.tickData.releaseLock();
 
             if (isTickDataNeeded)
             {
@@ -314,19 +325,17 @@ static void requestMissingData(unsigned int prefetchDepth, unsigned int networkT
             if (!missingCount && isTickDataStored && !state.transactionsComplete)
             {
                 setMem(transactionFlags, NUMBER_OF_TRANSACTIONS_PER_TICK / 8, 0xff);
-                ts.tickData.acquireLock();
-                const TickData& tickData = ts.tickData[tick - system.initialTick];
+                copyStoredTickData(tick);
                 const unsigned long long* offsets = ts.tickTransactionOffsets.getByTickInCurrentEpoch(tick);
                 for (unsigned int i = 0; i < NUMBER_OF_TRANSACTIONS_PER_TICK; i++)
                 {
-                    if (!isZero(tickData.transactionDigests[i]) && !offsets[i]
-                        && !FastTxWindow::lookup(tick, tickData.transactionDigests[i], currentTick))
+                    if (!isZero(tickDataCopy.transactionDigests[i]) && !offsets[i]
+                        && !FastTxWindow::lookup(tick, tickDataCopy.transactionDigests[i], currentTick))
                     {
                         transactionFlags[i >> 3] &= ~(1 << (i & 7));
                         missingCount++;
                     }
                 }
-                ts.tickData.releaseLock();
                 state.transactionsComplete = !missingCount;
             }
             if (missingCount && !pending[d].transactionsLive && now >= state.retryAt[TRANSACTIONS])
