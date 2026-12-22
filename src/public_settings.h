@@ -181,9 +181,11 @@ static constexpr unsigned int BPP9000_SOLUTION_THRESHOLD_DEFAULT = 6500;
 static constexpr unsigned int BPP9000_SOLUTION_THRESHOLD_DEFAULT = 4350;
 #endif
 
-// Prediction phase. Only a solution with at most this many errors in its frame answers; the first one qualifies the identity.
-// 8760 is the whole frame: every accepted solution answers.
+// Prediction phase. Only a computor's solution with at most this many errors in its frame answers; the first one qualifies the identity.
+// 8760 is the whole frame: every accepted solution of a computor answers.
 static constexpr unsigned int BPP9000_PREDICTION_THRESHOLD = 8760;
+// The same for a candidate's solution.
+static constexpr unsigned int BPP9000_PREDICTION_CANDIDATE_THRESHOLD = 4100;
 // The epoch switches to the prediction ranking when this many computors have qualified ...
 static constexpr unsigned int BPP9000_PREDICTION_SWITCH_COMPUTORS = 1;
 // ... unless fewer than this many hours of the epoch are left.

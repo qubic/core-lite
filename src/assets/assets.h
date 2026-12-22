@@ -196,14 +196,15 @@ static void deinitAssets()
     }
 }
 
-static long long issueAsset(const m256i& issuerPublicKey, const char __name[7], char numberOfDecimalPlaces, const char unitOfMeasurement[7], long long numberOfShares, unsigned short managingContractIndex,
+static long long issueAsset(const m256i& issuerPublicKey, const char name[7], char numberOfDecimalPlaces, const char unitOfMeasurement[7], long long numberOfShares, unsigned short managingContractIndex,
     int* issuanceIndex, int* ownershipIndex, int* possessionIndex)
 {
     PROFILE_SCOPE();
 
-    // A literal like "TOKEN" is shorter than 7 bytes and a 7-letter name has no terminator, so stop at whichever comes first.
-    char name[8] = {0};
-    strncpy(name, __name, 7);
+    // Load the 7-byte name/unit into u64s without reading an 8th out-of-bounds byte.
+    // The high byte is masked off in the duplicate-name check and discarded on write, so this is behavior-preserving.
+    unsigned long long nameU64 = 0; copyMem(&nameU64, name, 7);
+    unsigned long long unitOfMeasurementU64 = 0; copyMem(&unitOfMeasurementU64, unitOfMeasurement, 7);
 
     *issuanceIndex = issuerPublicKey.m256i_u32[0] & (ASSETS_CAPACITY - 1);
 
@@ -252,9 +253,9 @@ iteration:
                 assetIssuance.issuerPublicKey = issuerPublicKey;
                 assetIssuance.numberOfShares = numberOfShares;
                 assetIssuance.managingContractIndex = managingContractIndex; // any SC can call issueAsset now (eg: QBOND) not just QX
-                *((unsigned long long*) assetIssuance.name) = *((unsigned long long*) name); // Order must be preserved!
+                *((unsigned long long*) assetIssuance.name) = nameU64; // Order must be preserved!
                 assetIssuance.numberOfDecimalPlaces = numberOfDecimalPlaces; // Order must be preserved!
-                *((unsigned long long*) assetIssuance.unitOfMeasurement) = *((unsigned long long*) unitOfMeasurement); // Order must be preserved!
+                *((unsigned long long*) assetIssuance.unitOfMeasurement) = unitOfMeasurementU64; // Order must be preserved!
                 logger.logAssetIssuance(assetIssuance);
 
                 return numberOfShares;
@@ -276,7 +277,7 @@ iteration:
     else
     {
         if (assets[*issuanceIndex].varStruct.issuance.type == ISSUANCE
-            && ((*((unsigned long long*)assets[*issuanceIndex].varStruct.issuance.name)) & 0xFFFFFFFFFFFFFF) == ((*((unsigned long long*)name)) & 0xFFFFFFFFFFFFFF)
+            && ((*((unsigned long long*)assets[*issuanceIndex].varStruct.issuance.name)) & 0xFFFFFFFFFFFFFF) == (nameU64 & 0xFFFFFFFFFFFFFF)
             // QX and QSWAP key assets by issuer with u64[3] replaced by the name, so issuers equal in the low 192 bits must not share a name
             && assets[*issuanceIndex].varStruct.issuance.publicKey.m256i_u64[0] == issuerPublicKey.m256i_u64[0]
             && assets[*issuanceIndex].varStruct.issuance.publicKey.m256i_u64[1] == issuerPublicKey.m256i_u64[1]
