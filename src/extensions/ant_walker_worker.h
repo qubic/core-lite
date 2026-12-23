@@ -201,9 +201,6 @@ void runWorker(unsigned int workerIndex)
         }
         else
         {
-            // Per job: the control and output neurons live in the engine and follow the pool seed.
-            engine->deriveControlOutput(gPoolSeed, gPool);
-
             const Ann* parentAnn;
             if (job.isRoot)
             {

@@ -126,6 +126,16 @@ static inline unsigned long long _tzcnt_u64(unsigned long long value)
     return value ? (unsigned long long)__builtin_ctzll(value) : 64ULL;
 }
 
+static inline unsigned int _tzcnt_u32(unsigned int value)
+{
+    return value ? (unsigned int)__builtin_ctz(value) : 32u;
+}
+
+static inline long long _mm_popcnt_u64(unsigned long long value)
+{
+    return (long long)__builtin_popcountll(value);
+}
+
 static inline unsigned int _blsr_u32(unsigned int value)
 {
     return value & (value - 1u);

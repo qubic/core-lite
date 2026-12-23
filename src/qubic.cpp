@@ -239,6 +239,7 @@ TickStorage::TransactionsDigestAccess TickStorage::transactionsDigestAccess;
 
 #define CONTRACT_STATES_DEPTH 10 // Is derived from MAX_NUMBER_OF_CONTRACTS (=N)
 #define TICK_REQUESTING_PERIOD 500ULL
+#define CATCHUP_REQUESTING_PERIOD 100ULL
 #define MAX_NUMBER_EPOCH 1000ULL
 #if defined(TESTNET) && defined(TESTNET_LITE_RAM)
 #define NUMBER_OF_MINER_SOLUTION_FLAGS 0x10000000 // 16 MB bitmap — LITE testnet
@@ -438,6 +439,11 @@ static unsigned int competitorScores[(NUMBER_OF_COMPUTORS - QUORUM) * 2];
 static unsigned int competitorPredictionKeys[(NUMBER_OF_COMPUTORS - QUORUM) * 2];
 static unsigned int competitorTicks[(NUMBER_OF_COMPUTORS - QUORUM) * 2];
 static bool competitorComputorStatuses[(NUMBER_OF_COMPUTORS - QUORUM) * 2];
+// The 225 worst current computors, copied out of the competitor list for its merge
+static m256i worstComputorPublicKeys[NUMBER_OF_COMPUTORS - QUORUM];
+static unsigned int worstComputorScores[NUMBER_OF_COMPUTORS - QUORUM];
+static unsigned int worstComputorPredictionKeys[NUMBER_OF_COMPUTORS - QUORUM];
+static unsigned int worstComputorTicks[NUMBER_OF_COMPUTORS - QUORUM];
 static constexpr unsigned int NO_MINER_SCORE = 0xFFFFFFFFU;
 static unsigned int minimumComputorScore = NO_MINER_SCORE;
 static unsigned int minimumCandidateScore = NO_MINER_SCORE;
@@ -2767,8 +2773,8 @@ static void processRequestSystemInfo(Peer* peer, RequestResponseHeader* header)
 // Per-processor revenue response buffers
 static RespondRevenueData gRevenueDataResponseBuffer[MAX_NUMBER_OF_PROCESSORS];
 
-// Returns the current (approximate) raw per-computor revenue scores so a consumer can compute revenue
-// without reprocessing transactions. This function is pure copy, no computation
+// Returns the current (approximate) raw per-computor revenue scores and per-tick TX factor so a consumer can compute
+// revenue without reprocessing transactions. No ranking is done here
 static void processRequestRevenueData(unsigned long long processorNumber, Peer* peer, RequestResponseHeader* header)
 {
     if (processorNumber >= MAX_NUMBER_OF_PROCESSORS)
@@ -2786,6 +2792,8 @@ static void processRequestRevenueData(unsigned long long processorNumber, Peer* 
         response.txScore[i] = gMultiDimRevenue.txScore[i];
         response.oracleScore[i] = oracleEngine.getRevenuePointUnsafe(i);
         response.dogeScore[i] = gDogeMiningSharesCounter.getSharesCount(i);
+        const unsigned long long ticks = gMultiDimRevenue.tickTxFactorCount[i];
+        response.tickTxFactor[i] = ticks ? gMultiDimRevenue.tickTxFactorSum[i] / ticks : 0;
     }
 
     enqueueResponse(peer, sizeof(response), RespondRevenueData::type(), header->dejavu(), &response);
@@ -4293,29 +4301,42 @@ static void updateMinerRankingAndFutureComputors(
     }
     RELEASE(minerScoreArrayLock);
 
-    // bubble sorting -> top 225 from competitorPublicKeys have computors and candidates which are the best from that subset
-    for (unsigned int i = NUMBER_OF_COMPUTORS - QUORUM; i < (NUMBER_OF_COMPUTORS - QUORUM) * 2; i++)
+    // Both halves are sorted: the computor block and the candidate block of the miner ranking stay sorted, and the
+    // filler entries rank below every candidate. Merging the halves sorts the list -> top 225 have computors and
+    // candidates which are the best from that subset. Of a computor and a candidate that rank equal, the computor
+    // comes first.
+    copyMem(worstComputorPublicKeys, competitorPublicKeys, sizeof(worstComputorPublicKeys));
+    copyMem(worstComputorScores, competitorScores, sizeof(worstComputorScores));
+    copyMem(worstComputorPredictionKeys, competitorPredictionKeys, sizeof(worstComputorPredictionKeys));
+    copyMem(worstComputorTicks, competitorTicks, sizeof(worstComputorTicks));
+    unsigned int computorPosition = 0;
+    unsigned int candidatePosition = NUMBER_OF_COMPUTORS - QUORUM;
+    for (unsigned int i = 0; i < (NUMBER_OF_COMPUTORS - QUORUM) * 2; i++)
     {
-        int j = i;
-        const m256i tmpPublicKey = competitorPublicKeys[j];
-        const unsigned int tmpScore = competitorScores[j];
-        const unsigned int tmpPredictionKey = competitorPredictionKeys[j];
-        const unsigned int tmpTick = competitorTicks[j];
-        const bool tmpComputorStatus = false;
-        while (j
-            && ranksBelow(competitorPredictionKeys[j - 1], competitorScores[j - 1], competitorTicks[j - 1],
-                competitorPredictionKeys[j], competitorScores[j], competitorTicks[j]))
+        bool takeCandidate = (computorPosition == NUMBER_OF_COMPUTORS - QUORUM);
+        if (!takeCandidate && candidatePosition < (NUMBER_OF_COMPUTORS - QUORUM) * 2)
         {
-            competitorPublicKeys[j] = competitorPublicKeys[j - 1];
-            competitorScores[j] = competitorScores[j - 1];
-            competitorPredictionKeys[j] = competitorPredictionKeys[j - 1];
-            competitorTicks[j] = competitorTicks[j - 1];
-            competitorComputorStatuses[j] = competitorComputorStatuses[j - 1];
-            competitorPublicKeys[--j] = tmpPublicKey;
-            competitorScores[j] = tmpScore;
-            competitorPredictionKeys[j] = tmpPredictionKey;
-            competitorTicks[j] = tmpTick;
-            competitorComputorStatuses[j] = tmpComputorStatus;
+            takeCandidate = ranksBelow(worstComputorPredictionKeys[computorPosition], worstComputorScores[computorPosition],
+                worstComputorTicks[computorPosition], competitorPredictionKeys[candidatePosition],
+                competitorScores[candidatePosition], competitorTicks[candidatePosition]);
+        }
+        if (takeCandidate)
+        {
+            competitorPublicKeys[i] = competitorPublicKeys[candidatePosition];
+            competitorScores[i] = competitorScores[candidatePosition];
+            competitorPredictionKeys[i] = competitorPredictionKeys[candidatePosition];
+            competitorTicks[i] = competitorTicks[candidatePosition];
+            competitorComputorStatuses[i] = false;
+            candidatePosition++;
+        }
+        else
+        {
+            competitorPublicKeys[i] = worstComputorPublicKeys[computorPosition];
+            competitorScores[i] = worstComputorScores[computorPosition];
+            competitorPredictionKeys[i] = worstComputorPredictionKeys[computorPosition];
+            competitorTicks[i] = worstComputorTicks[computorPosition];
+            competitorComputorStatuses[i] = true;
+            computorPosition++;
         }
     }
 
@@ -4889,8 +4910,11 @@ static void processTickTransactionAntColonySolution(
         const unsigned int newScore = childRating.rankingKey();
         bool switchedNow = false;
         long long nowMs = 0;
+        PredictionEviction eviction;
+        eviction.evicted = false;
+        const bool isComputor = (computorIndex(transaction->sourcePublicKey) >= 0);
         if (getPredictionTickTimeMs(nextTickData, nowMs)
-            && gPredictionPhase.needsAnswers(transaction->sourcePublicKey, childRating))
+            && gPredictionPhase.needsAnswers(transaction->sourcePublicKey, childRating, isComputor))
         {
             if (childAnn != nullptr)
             {
@@ -4905,13 +4929,19 @@ static void processTickTransactionAntColonySolution(
             ACQUIRE(gPredictionPhaseLock);
             gPredictionPhase.recordSolution(
                 transaction->sourcePublicKey, childRating, system.tick, transactionIndex, nowMs,
-                gBtcPriceFeed.image.baseHour, computorIndex(transaction->sourcePublicKey) >= 0, gPredictionAnswers);
+                gBtcPriceFeed.image.baseHour, isComputor, gPredictionAnswers, &eviction);
             switchedNow = gPredictionPhase.trySwitch(system.tick, nowMs, PredictionPhase::epochEndHour(system.epoch));
             if (switchedNow)
             {
                 gPredictionPhase.updateFoldedDigest();
             }
             RELEASE(gPredictionPhaseLock);
+        }
+        // The evicted candidate lost its prediction record, so it is no longer ranked by its accuracy. Its score
+        // stays: NO_MINER_SCORE never improves it.
+        if (eviction.evicted)
+        {
+            updateMinerRankingAndFutureComputors(eviction.publicKey, NO_MINER_SCORE, system.tick, true, PREDICTION_NO_RANKING_KEY);
         }
         updateMinerRankingAndFutureComputors(transaction->sourcePublicKey, newScore, system.tick);
         if (switchedNow)
@@ -11870,6 +11900,7 @@ static void tickForkChildPromote(unsigned int strictUntilTick)
         peers[i].receiveData.FragmentTable[0].FragmentBuffer = peers[i].receiveBuffer;
     }
     PeerReaper::resetForChildPromote();
+    CatchupRequests::reset();
     if (gAsyncFileIO)
     {
         gAsyncFileIO->reinitForChildPromote();
@@ -12481,7 +12512,27 @@ EFI_STATUS efi_main(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* systemTable)
                     }
                 }
 
+#if USE_FUTURE_TICK_PREFETCH
+                {
+                    // Behind on AUX: request each missing piece once instead of the periodic fan-out below.
+                    static unsigned long long catchupRequestTick = 0;
+                    if (curTimeTick - catchupRequestTick >= CATCHUP_REQUESTING_PERIOD * frequency / 1000)
+                    {
+                        catchupRequestTick = curTimeTick;
+                        const unsigned int prefetchDepth = opt_future_tick_prefetch::computePrefetchDepth();
+                        const bool isCatchingUp = !isMainMode() && !epochTransitionState && prefetchDepth > 2
+                            && ts.tickInCurrentEpochStorage(system.tick + 1);
+                        CatchupRequests::gActive.store(isCatchingUp, std::memory_order_relaxed);
+                        if (isCatchingUp)
+                        {
+                            opt_future_tick_prefetch::requestMissingData(prefetchDepth, opt_future_tick_prefetch::estimateNetworkTip());
+                        }
+                    }
+                }
+#endif
+
                 if (curTimeTick - tickRequestingTick >= TICK_REQUESTING_PERIOD * frequency / 1000
+                    && !CatchupRequests::gActive.load(std::memory_order_relaxed)
                     && ts.tickInCurrentEpochStorage(system.tick + 1)
                     && !epochTransitionState)
                 {
@@ -12535,7 +12586,8 @@ EFI_STATUS efi_main(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* systemTable)
                     futureTickRequestingIndicator = gFutureTickTotalNumberOfComputors;
 
 #if USE_FUTURE_TICK_PREFETCH
-                    const unsigned int prefetchDepth = opt_future_tick_prefetch::computePrefetchDepth();
+                    // An AUX node that is further behind leaves this to requestMissingData().
+                    const unsigned int prefetchDepth = isMainMode() ? opt_future_tick_prefetch::computePrefetchDepth() : 2;
 #endif
 
                     ts.tickData.acquireLock();
