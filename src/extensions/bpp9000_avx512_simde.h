@@ -24,8 +24,15 @@
 #endif
 
 #define SIMDE_ENABLE_NATIVE_ALIASES
+#if defined(_MSC_VER) && !defined(__clang__)
+// The test build treats warnings as errors, and SIMDe's portable fallbacks narrow integers.
+#pragma warning(push, 0)
+#endif
 #include <lib/platform_common/simde/x86/avx512.h>
 #include <lib/platform_common/simde/x86/bmi.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(pop)
+#endif
 
 // Upstream SIMDe defines these as `(k1) & call(...)` with no outer parentheses, so `(cast)MACRO << n` misparses.
 // The vendored copy adds them; without them sizeof binds to (k1) alone and this stops being a constant expression.
@@ -100,6 +107,39 @@ LITE_SIMD_INLINE __m512i liteSet1Epi8(char value)
 }
 #undef _mm512_set1_epi8
 #define _mm512_set1_epi8(value) liteSet1Epi8((char)(value))
+
+// --- ternary logic ---
+
+// a ? b : c bit by bit.
+LITE_SIMD_INLINE __m128i liteSelectBits128(__m128i a, __m128i b, __m128i c)
+{
+    return _mm_or_si128(_mm_and_si128(a, b), _mm_andnot_si128(a, c));
+}
+
+LITE_SIMD_INLINE __m256i liteSelectBits256(__m256i a, __m256i b, __m256i c)
+{
+    return _mm256_or_si256(_mm256_and_si256(a, b), _mm256_andnot_si256(a, c));
+}
+
+LITE_SIMD_INLINE __m512i liteSelectBits512(__m512i a, __m512i b, __m512i c)
+{
+    const LiteYmmPair x = liteSplit512(a);
+    const LiteYmmPair y = liteSplit512(b);
+    const LiteYmmPair z = liteSplit512(c);
+    return liteJoin512(liteSelectBits256(x.lo, y.lo, z.lo), liteSelectBits256(x.hi, y.hi, z.hi));
+}
+
+// SIMDe's version switches over all 256 truth tables and MSVC runs out of memory on it. The table is pasted into the
+// name, so a table the engine starts to use fails to compile until it is added: 0xCA is a ? b : c, 0xD8 is c ? b : a.
+#define liteTernary128_0xCA(a, b, c) liteSelectBits128((a), (b), (c))
+#define liteTernary256_0xD8(a, b, c) liteSelectBits256((c), (b), (a))
+#define liteTernary512_0xCA(a, b, c) liteSelectBits512((a), (b), (c))
+#undef _mm_ternarylogic_epi64
+#define _mm_ternarylogic_epi64(a, b, c, table) liteTernary128_##table((a), (b), (c))
+#undef _mm256_ternarylogic_epi32
+#define _mm256_ternarylogic_epi32(a, b, c, table) liteTernary256_##table((a), (b), (c))
+#undef _mm512_ternarylogic_epi64
+#define _mm512_ternarylogic_epi64(a, b, c, table) liteTernary512_##table((a), (b), (c))
 
 // --- byte masks ---
 

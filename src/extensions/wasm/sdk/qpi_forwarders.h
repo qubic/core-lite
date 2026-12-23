@@ -20,7 +20,8 @@ long long QPI::QpiContextProcedureCall::transfer(const m256i& destination, long 
     return lh_transfer(&destination, amount);
 }
 
-long long QPI::QpiContextProcedureCall::__transfer(const m256i& destination, long long amount, unsigned char transferType) const
+// No host import carries a dividend label, so it is dropped here.
+long long QPI::QpiContextProcedureCall::__transfer(const m256i& destination, long long amount, unsigned char transferType, const Asset&) const
 {
     return lh_transferTyped(&destination, amount, transferType);
 }
