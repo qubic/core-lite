@@ -61,6 +61,7 @@ struct HostServices
     // Context parameters point to the host-owned QpiContext for the active call.
     long long (*transfer)(const void* ctx, const void* dest32, long long amount);
     long long (*transferTyped)(const void* ctx, const void* dest32, long long amount, unsigned char transferType);
+    long long (*payDividend)(const void* ctx, const void* dest32, long long amount, unsigned long long assetName, const void* issuer32);
     void      (*abort)(const void* ctx, unsigned int errorCode);
     long long (*burn)(const void* ctx, long long amount, unsigned int contractIndexBurnedFor);
     unsigned short (*epoch)(const void* ctx);

@@ -1,7 +1,7 @@
 #pragma once
 
 // Canonical rows shared by WAMR registration and SDK metadata generation.
-#define WASM_ABI_VERSION 8u
+#define WASM_ABI_VERSION 9u
 
 // G/H selects generated or handwritten adapters; Q/I selects QPI-bound or infrastructure calls.
 
@@ -31,6 +31,7 @@
     GI("k12",                                 k12,                                  "(iii)")     \
     HQ("transfer",                            transfer,       w_transfer,           "(iI)I")     \
     HQ("transferTyped",                       transferTyped,  w_transferTyped,      "(iIi)I")    \
+    HQ("payDividend",                         payDividend,    w_payDividend,        "(iIIi)I")   \
     HQ("abort",                               abort,          w_abort,              "(i)")       \
     HQ("burn",                                burn,           w_burn,               "(Ii)I")     \
     GQ("epoch",                               epoch,                                "()i")       \

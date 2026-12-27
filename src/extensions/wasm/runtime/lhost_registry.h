@@ -345,6 +345,15 @@ static int64_t w_transferTyped(wasm_exec_env_t execEnv, uint32_t destinationOffs
     return hostServices.transferTyped(callContext->ctx, destination, amount, (unsigned char)transferType);
 }
 
+static int64_t w_payDividend(wasm_exec_env_t execEnv, uint32_t destinationOffset, int64_t amount, uint64_t name, uint32_t issuerOffset)
+{
+    CallContext* callContext = activeCallContext(execEnv);
+    void* destination = nativeAddress(execEnv, destinationOffset);
+
+    traceHostCall(callContext, "payDividend", hex(destination, 8) + ".. " + std::to_string(amount) + " name=" + std::to_string(name));
+    return hostServices.payDividend(callContext->ctx, destination, amount, name, nativeAddress(execEnv, issuerOffset));
+}
+
 static void w_abort(wasm_exec_env_t execEnv, uint32_t errorCode)
 {
     CallContext* callContext = activeCallContext(execEnv);

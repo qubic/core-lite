@@ -24,6 +24,7 @@ static HostServices hostServices =
     .k12 = &hashK12,
     .transfer = &transfer,
     .transferTyped = &transferTyped,
+    .payDividend = &payDividend,
     .abort = &abortCall,
     .burn = &burn,
     .epoch = &epoch,
