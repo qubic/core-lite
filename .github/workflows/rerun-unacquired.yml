@@ -4,7 +4,7 @@ name: Rerun unacquired jobs
 # this reruns the failed jobs of such a run, and leaves a run alone when any job really failed.
 on:
   workflow_run:  # zizmor: ignore[dangerous-triggers] reads job results and reruns them, checks out nothing
-    workflows: [CI]
+    workflows: [CI, qinit release]
     types: [completed]
 
 permissions: {}
