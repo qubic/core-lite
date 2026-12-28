@@ -538,6 +538,10 @@ RPC_ROUTE("GET", "/live/v1/whoami")
     (void)req;
     Json::Value result;
     result["backend"] = "core";
+#ifdef LITE_WASM_SC
+    // a client built for another abi can name the mismatch before it uploads anything.
+    result["abi"] = WASM_ABI_VERSION;
+#endif
     return jsonResp(result);
 }
 
