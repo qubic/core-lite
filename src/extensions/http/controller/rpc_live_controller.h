@@ -1278,8 +1278,8 @@ RPC_ROUTE("GET", "/live/v1/dev/advance-epoch")
             break;
     }
     tickDelay = savedTickDelay;
-    if ((unsigned int)system.epoch == startEpoch)
-        forceSwitchEpoch = false;
+    // the tick loop clears the flag when a switch begins, so one set after that would stay on and empty every tick of the new epoch.
+    forceSwitchEpoch = false;
 
     Json::Value json;
     json["fromEpoch"] = startEpoch;
