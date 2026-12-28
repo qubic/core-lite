@@ -2585,7 +2585,7 @@ static void processRequestAntEpochContext(Peer* peer, RequestResponseHeader* hea
     respond.threshold = gAntColony.errorThreshold();
     respond.freshnessWindow = ANT_PUBLISH_WINDOW_TICKS;
     respond.solutionCount = gAntColony.solutionCount();
-    respond.freeAnnSlotsCount = gAntColony.freeAnnSlotsCount();
+    respond.freeAnnSlotsCount = gAntColony.freeAnnSlotsCount(system.tick);
     respond.maxChildrenPerParent = ANT_MAX_CHILDREN_PER_PARENT;
     respond.epoch = system.epoch;
     respond.topologyHash = *(const m256i*)BPP9000_TOPOLOGY_HASH;
@@ -7583,6 +7583,13 @@ static bool loadAllNodeStates()
     if (!btcFeedReadSnapshotFile(BTC_PRICE_SERIES_SNAPSHOT_FILE_NAME, directory, gBtcPriceFeedIoBuffer, system.epoch))
     {
         logToConsole(L"No usable BTC price series snapshot. Skip using node states snapshot.");
+        return false;
+    }
+
+    // The same for the ant colony.
+    if (!gAntColony.checkSnapshotVersion(system.epoch, directory))
+    {
+        logToConsole(L"No usable ant colony snapshot. Skip using node states snapshot.");
         return false;
     }
 
@@ -12978,7 +12985,7 @@ unsigned long long getTotalRam()
         + sizeof(AnchorRing)
         + sizeof(QPI::HashMap<SolutionRef, unsigned int, ANT_CHILD_HEAD_BY_PARENT_SIZE>)
         + sizeof(QPI::HashMap<m256i, unsigned int, ANT_CHILD_HEAD_BY_MINER_SIZE>)
-        + sizeof(QPI::HashSet<AntDedupKey, ANT_DEDUP_SIZE>)
+        + sizeof(QPI::HashSet<AntDedupDigest, ANT_DEDUP_SIZE, AntDedupDigestHash>)
         + sizeof(AntColonyBpp9000T::ExportSet)
         + ANT_SNAPSHOT_SCRATCH_BYTES);
 
