@@ -110,8 +110,8 @@ TEST(TestAntColonyStore, ClaimThenPublishSuppliesTheNetwork)
 
     AntColonyBpp9000T::Ann rebuilt;
     setMem(&rebuilt, sizeof(rebuilt), 0);
-    rebuilt.lut[0] = 2;
-    rebuilt.lut[5] = 1;
+    rebuilt.neighbor[0] = 2;
+    rebuilt.neighbor[5] = 1;
     unsigned int annHash;
     KangarooTwelve(&rebuilt, sizeof(rebuilt), &annHash, sizeof(annHash));
     colony->publishAnn(slot, rebuilt, annHash, 0);
@@ -323,7 +323,7 @@ TEST(TestAntColonyStore, TrustMarkOutlivesTheLateNetworkAndTheSnapshot)
     ASSERT_EQ(colony->tryClaimAnn((unsigned int)trusted), AntColonyBpp9000T::AnnClaimOwned);
     AntColonyBpp9000T::Ann rebuilt;
     setMem(&rebuilt, sizeof(rebuilt), 0);
-    rebuilt.lut[0] = 1;
+    rebuilt.neighbor[0] = 1;
     unsigned int annHash;
     KangarooTwelve(&rebuilt, sizeof(rebuilt), &annHash, sizeof(annHash));
     colony->publishAnn((unsigned int)trusted, rebuilt, annHash, 0);
