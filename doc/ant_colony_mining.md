@@ -26,12 +26,12 @@ enough counted hours the identity is ranked by its **accuracy**.
 
 | Rule | Result | Section |
 |------|--------|---------|
-| Only an accepted solution within its threshold in its frame, at any shift, **answers**: `error <= BPP9000_PREDICTION_THRESHOLD` (8760, the whole frame, so every accepted solution) for a computor, `error <= BPP9000_PREDICTION_CANDIDATE_THRESHOLD` (4100) for a candidate. An identity **qualifies** with its first one. | only a qualified identity takes part in the prediction | 2.4a |
+| Only an accepted solution within its threshold in its frame, at any shift, **answers**: `error <= BPP9000_PREDICTION_THRESHOLD` for a computor, `error <= BPP9000_PREDICTION_CANDIDATE_THRESHOLD` for a candidate. An identity **qualifies** with its first one. | only a qualified identity takes part in the prediction | 2.4a |
 | The epoch **switches** when `BPP9000_PREDICTION_SWITCH_COMPUTORS` (1) computor has qualified, unless 24 hours or less of the epoch are left. | without a switch the epoch stays in training | 2.4a |
 | After the switch the **last accepted** solution of an identity that is within its threshold gives its answers, also when it is weaker than an earlier one. | the answers of every hour that is still open are replaced | 2.4a |
 | A solution answers hour `H` only if it is executed more than `BPP9000_PREDICTION_DEADLINE_SEC` (3600 s, 60 minutes) before `H`: for 11:00, at 09:59:59.999 at the latest. | a later solution is valid but answers only the hours after `H` | 2.4a |
 | An identity with `BPP9000_PREDICTION_MIN_CORRECT` (50) correct hours is ranked by its **accuracy**: correct hours / counted hours. | it ranks above every identity that is not ranked by accuracy; those stay ranked as in training | 2.4a |
-| When the candidate entries of the prediction table are full, a new candidate with a strictly better solution **evicts** the worst candidate, ranked by accuracy or not, and takes its entry as a new identity. Computors are never evicted. | the evicted candidate loses its answers and its counted hours and is ranked as in training again | 2.4a |
+| When the candidate entries of the prediction table are full, a new candidate with a strictly better solution than the last candidate in the ranking order (accuracy first, then score) **evicts** it and takes its entry as a new identity. Computors are never evicted. | the evicted candidate loses its answers and its counted hours and is ranked as in training again | 2.4a |
 
 **What a miner or pool has to change**
 
@@ -40,8 +40,8 @@ enough counted hours the identity is ranked by its **accuracy**.
   `REQUEST_PREDICTION_IDENTITY` (84 / 85) (sections 2.7f, 2.7g).
 - After the switch, every accepted solution within its prediction threshold replaces the identity's
   answers for the open hours. Publish such a solution only if its network is the one meant to predict.
-- A candidate's solution answers only with `error <= BPP9000_PREDICTION_CANDIDATE_THRESHOLD` (4100). This
-  value is not in the phase reply.
+- A candidate's threshold `BPP9000_PREDICTION_CANDIDATE_THRESHOLD` is the computors' threshold
+  `BPP9000_PREDICTION_THRESHOLD`, the `threshold` of the phase reply.
 - A network's answers are fixed when the network is created. Compute them before publishing
   (section 2.4a).
 
@@ -400,8 +400,7 @@ rules of section 2.4 are the same in both phases.
 
 **Qualifying.** An identity qualifies with a solution that is accepted, has a matching claimed score,
 and is within its threshold in its own frame, at any shift. A computor of the epoch needs
-`error <= BPP9000_PREDICTION_THRESHOLD` (8760, the whole frame, so every such solution qualifies it). A
-candidate needs `error <= BPP9000_PREDICTION_CANDIDATE_THRESHOLD` (4100). A solution above its threshold
+`error <= BPP9000_PREDICTION_THRESHOLD`, a candidate `error <= BPP9000_PREDICTION_CANDIDATE_THRESHOLD`. A solution above its threshold
 is still accepted and ranked by its score, but it never answers. Computors and candidates can qualify.
 
 **The switch.** The epoch switches in the tick in which the first current computor qualifies
@@ -462,10 +461,12 @@ the ranking as before.
 
 **Eviction.** The prediction table holds `MAX_NUMBER_OF_MINERS` entries, `NUMBER_OF_COMPUTORS` of them
 kept for the computors, so a computor always finds room. When the candidate entries are full, a candidate
-that is not in the table finds room only by evicting the worst candidate: the one with the worst best
-`(shift, error)` among its answering solutions. At a tie it is the one that reached that best in the later
-tick, then the later entry. A candidate ranked by accuracy can be evicted too. The new candidate's solution must
-be strictly better than that best, else it does not answer. The evicted candidate loses its entry, with its
+that is not in the table finds room only by evicting the last candidate in the ranking order: a candidate
+ranked by accuracy comes before every one that is not, then the lower accuracy goes first, then the fewer
+counted hours, then the one with the worse best `(shift, error)` among its answering solutions. At a tie it is the one that reached that best
+in the later tick, then the later entry. So a candidate ranked by accuracy is evicted only when every
+candidate is ranked. A new candidate has no accuracy yet, so its solution is compared only with the best of
+that last candidate: it must be strictly better, else it does not answer. The evicted candidate loses its entry, with its
 answers and its counted and correct hours, and is ranked as in training again by its score. The new
 candidate takes the entry as a new identity, and so does an evicted candidate that comes back later.
 Computors are never evicted.
@@ -498,8 +499,8 @@ vote of that tick.
 **For a miner.** Read the phase (section 2.7f). Before the switch nothing changes. After the switch
 and once the identity has qualified, every accepted solution within its threshold becomes the identity's predictor, so
 publish only a network whose answers you want, and publish it well before the deadline of the next
-hour. `threshold` (the computors' threshold) and `deadlineSeconds` in the phase reply are the values the
-node uses. The candidates' threshold is `BPP9000_PREDICTION_CANDIDATE_THRESHOLD`. `hours` and
+hour. `threshold` (the computors' and the candidates' threshold) and `deadlineSeconds` in the phase reply
+are the values the node uses. `hours` and
 `correct` in the identity reply (section 2.7g) are the two numbers the accuracy is made of.
 
 ### 2.5 The deposit
