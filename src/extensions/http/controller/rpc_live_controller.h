@@ -538,6 +538,10 @@ RPC_ROUTE("GET", "/live/v1/whoami")
     (void)req;
     Json::Value result;
     result["backend"] = "core";
+#ifdef LITE_WASM_SC
+    // a client built for another abi can name the mismatch before it uploads anything.
+    result["abi"] = WASM_ABI_VERSION;
+#endif
     return jsonResp(result);
 }
 
@@ -1278,8 +1282,8 @@ RPC_ROUTE("GET", "/live/v1/dev/advance-epoch")
             break;
     }
     tickDelay = savedTickDelay;
-    if ((unsigned int)system.epoch == startEpoch)
-        forceSwitchEpoch = false;
+    // the tick loop clears the flag when a switch begins, so one set after that would stay on and empty every tick of the new epoch.
+    forceSwitchEpoch = false;
 
     Json::Value json;
     json["fromEpoch"] = startEpoch;

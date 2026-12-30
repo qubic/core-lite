@@ -211,6 +211,11 @@ static long long transferTyped(const void* context, const void* destination, lon
     return procedureContext(context)->__transfer(*(const m256i*)destination, amount, transferType);
 }
 
+static long long payDividend(const void* context, const void* destination, long long amount, unsigned long long name, const void* issuer)
+{
+    return procedureContext(context)->payDividend(*(const m256i*)destination, amount, QPI::Asset{ *(const m256i*)issuer, name });
+}
+
 static void abortCall(const void* context, unsigned int errorCode)
 {
     procedureContext(context)->__qpiAbort(errorCode);

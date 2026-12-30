@@ -7,12 +7,19 @@
 // The node's are too large for a test machine, need reduction
 #define ANT_MAX_NODES_PER_EPOCH ANT_MAX_NODES_PER_EPOCH_NODE
 #define ANT_REPLAY_CACHE_SIZE ANT_REPLAY_CACHE_SIZE_NODE
+#define ANT_STORE_EXTENSION_TICK ANT_STORE_EXTENSION_TICK_NODE
+#define ANT_MAX_NODES_BEFORE_EXTENSION ANT_MAX_NODES_BEFORE_EXTENSION_NODE
 #include "../src/public_settings.h"
 #undef ANT_MAX_NODES_PER_EPOCH
 #undef ANT_REPLAY_CACHE_SIZE
+#undef ANT_STORE_EXTENSION_TICK
+#undef ANT_MAX_NODES_BEFORE_EXTENSION
 // Room for more root nodes than the identity map has entries, so a test can fill that map.
 static constexpr unsigned int ANT_MAX_NODES_PER_EPOCH = 1u << 17;
 static constexpr unsigned int ANT_REPLAY_CACHE_SIZE = 1u << 19;
+// Before TEST_PUBLISH_TICK, so only the tests of the extension see the small store.
+static constexpr unsigned int ANT_STORE_EXTENSION_TICK = 99500;
+static constexpr unsigned int ANT_MAX_NODES_BEFORE_EXTENSION = 4;
 
 // The bound colony, not the bare template: these tests check bpp9000's binding as well as the rules.
 #include "../src/mining/ant_colony/ant_colony_bpp9000.h"
@@ -66,8 +73,8 @@ static ValidityResult admit(const ChildCandidate& child, const AntSolutionRecord
     return AntColonyBpp9000T::validateChild(child, parent, childCount, TEST_THRESHOLD);
 }
 
-// Both parts of the ANN are packed in the store: wiring at the population's index width and the LUTs
-// five trits to a byte. A mistake in either one hands children a wrong parent.
+// The ANN is packed in the store: the wiring at the population's index width. A mistake hands children a
+// wrong parent.
 TEST(TestAntColonyPackedAnn, StoreLoadRoundTripsTheWholeAnn)
 {
     static AntColonyBpp9000T::Ann src;
@@ -75,10 +82,6 @@ TEST(TestAntColonyPackedAnn, StoreLoadRoundTripsTheWholeAnn)
     for (unsigned long long i = 0; i < links; i++)
     {
         src.neighbor[i] = (unsigned short)((i * 7919) % BPP9000_POPULATION_THRESHOLD);
-    }
-    for (unsigned long long i = 0; i < sizeof(src.lut); i++)
-    {
-        src.lut[i] = (unsigned char)(i % 3);   // mutate() only ever writes 0, 1 or 2
     }
 
     static AntColonyBpp9000T::PackedAnn packed;
@@ -92,10 +95,6 @@ TEST(TestAntColonyPackedAnn, StoreLoadRoundTripsTheWholeAnn)
     {
         ASSERT_EQ(back.neighbor[i], src.neighbor[i]) << "link " << i;
     }
-    for (unsigned long long i = 0; i < sizeof(src.lut); i++)
-    {
-        ASSERT_EQ(back.lut[i], src.lut[i]) << "entry " << i;
-    }
 }
 
 // The stored size is what the pool and the replay cache are allocated from, so pin it to the encoding
@@ -104,8 +103,7 @@ TEST(TestAntColonyPackedAnn, StoredSizeMatchesTheEncoding)
 {
     const unsigned long long indexBits = score_engine::bitsToIndex(BPP9000_POPULATION_THRESHOLD);
     const unsigned long long data =
-        (BPP9000_POPULATION_THRESHOLD * BPP9000_NUMBER_OF_NEIGHBORS * indexBits + 7) / 8
-        + (BPP9000_POPULATION_THRESHOLD * 9 + 4) / 5;
+        (BPP9000_POPULATION_THRESHOLD * BPP9000_NUMBER_OF_NEIGHBORS * indexBits + 7) / 8;
     EXPECT_EQ(sizeof(AntColonyBpp9000T::PackedAnn), data + (8 - data % 8));
     EXPECT_EQ(sizeof(AntColonyBpp9000T::PackedAnn) % 8, 0u) << "ReplayEntry would gain an implicit gap";
     EXPECT_LT(sizeof(AntColonyBpp9000T::PackedAnn), sizeof(AntColonyBpp9000T::Ann));
@@ -312,7 +310,7 @@ static long long commitRootChild(AntColonyBpp9000T* colony, const m256i& owner, 
 
     AntColonyBpp9000T::Ann ann;
     setMem(&ann, sizeof(ann), 0);
-    ann.lut[0] = (unsigned char)(score % 3);
+    ann.neighbor[0] = (unsigned short)(score % BPP9000_POPULATION_THRESHOLD);
 
     // The real hash, not a stand-in: the snapshot rebuild re-derives it from the stored network.
     unsigned int annHash;
@@ -347,7 +345,7 @@ static long long commitChild(AntColonyBpp9000T* colony, const m256i& owner, cons
 
     AntColonyBpp9000T::Ann ann;
     setMem(&ann, sizeof(ann), 0);
-    ann.lut[0] = (unsigned char)(score % 3);
+    ann.neighbor[0] = (unsigned short)(score % BPP9000_POPULATION_THRESHOLD);
     unsigned int annHash;
     KangarooTwelve(&ann, sizeof(ann), &annHash, sizeof(annHash));
 
@@ -719,6 +717,102 @@ TEST(TestAntColonySnapshot, EmptyColonyWritesTheFullFileSet)
     EXPECT_EQ(colony->solutionCount(), 0u);
 }
 
+// A snapshot from before the store was extended has the same layout and loads, an unknown version is refused.
+TEST(TestAntColonySnapshot, LoadsTheVersionBeforeTheExtension)
+{
+    AntColonyBpp9000T* colony = freshColony();
+    ASSERT_NE(colony, nullptr) << colonyInitFailure();
+    ASSERT_NE(commitRootChild(colony, makeKey(6), 3800, 0, 1000), ANT_INVALID_INDEX);
+    ASSERT_TRUE(colony->saveSnapshot(TEST_EPOCH, NULL, TEST_INITIAL_TICK));
+
+    const unsigned long long headerBytes = sizeof(AntColonySnapshotMeta) + sizeof(AnchorRing) + sizeof(AntColonyBpp9000T::ExportSet);
+    std::vector<unsigned char> header(headerBytes);
+    ASSERT_EQ(load(ANT_SNAPSHOT_HEADER_FILENAME, headerBytes, header.data()), (long long)headerBytes);
+    AntColonySnapshotMeta meta;
+    copyMem(&meta, header.data(), sizeof(meta));
+    EXPECT_EQ(meta.version, AntColonySnapshotMeta::VERSION);
+
+    meta.version = AntColonySnapshotMeta::VERSION_BEFORE_EXTENSION;
+    copyMem(header.data(), &meta, sizeof(meta));
+    ASSERT_EQ(save(ANT_SNAPSHOT_HEADER_FILENAME, headerBytes, header.data()), (long long)headerBytes);
+    EXPECT_TRUE(colony->loadSnapshot(TEST_EPOCH, NULL, TEST_ROOT_SEED, TEST_THRESHOLD, TEST_INITIAL_TICK));
+    EXPECT_EQ(colony->solutionCount(), 1u);
+
+    meta.version = AntColonySnapshotMeta::VERSION + 1;
+    copyMem(header.data(), &meta, sizeof(meta));
+    ASSERT_EQ(save(ANT_SNAPSHOT_HEADER_FILENAME, headerBytes, header.data()), (long long)headerBytes);
+    EXPECT_FALSE(colony->loadSnapshot(TEST_EPOCH, NULL, TEST_ROOT_SEED, TEST_THRESHOLD, TEST_INITIAL_TICK));
+}
+
+// Fills the store in the last tick before the extension.
+static void fillSmallStore(AntColonyBpp9000T* colony)
+{
+    for (unsigned int i = 0; i < ANT_MAX_NODES_BEFORE_EXTENSION; i++)
+    {
+        ASSERT_NE(commitRootChild(colony, makeKey(50 + i), 3800, i, 1100 + i, ANT_STORE_EXTENSION_TICK - 1), ANT_INVALID_INDEX);
+    }
+}
+
+TEST(TestAntColonyStore, GrowsAtTheExtensionTick)
+{
+    AntColonyBpp9000T* colony = freshColony();
+    ASSERT_NE(colony, nullptr) << colonyInitFailure();
+    fillSmallStore(colony);
+
+    const unsigned int smallStore = ANT_MAX_NODES_BEFORE_EXTENSION;
+    EXPECT_EQ(colony->freeAnnSlotsCount(ANT_STORE_EXTENSION_TICK - 1), 0u);
+    EXPECT_EQ(colony->freeAnnSlotsCount(ANT_STORE_EXTENSION_TICK), ANT_MAX_NODES_PER_EPOCH - smallStore);
+
+    // Full: valid, but not stored.
+    const unsigned long long notStored = colony->stats().acceptedNotStored;
+    EXPECT_EQ(commitRootChild(colony, makeKey(60), 3800, smallStore, 1200, ANT_STORE_EXTENSION_TICK - 1), ANT_INVALID_INDEX);
+    EXPECT_EQ(colony->stats().acceptedNotStored, notStored + 1);
+    EXPECT_EQ(colony->solutionCount(), smallStore);
+
+    // The same solution is stored in the next tick.
+    EXPECT_EQ(commitRootChild(colony, makeKey(60), 3800, 0, 1200, ANT_STORE_EXTENSION_TICK), (long long)smallStore);
+    EXPECT_EQ(colony->stats().acceptedNotStored, notStored + 1);
+}
+
+// A build with the small store misses nodes as soon as it has processed a tick of the extension with a full store.
+TEST(TestAntColonySnapshot, RefusesAnIncompleteTreeOfTheVersionBeforeTheExtension)
+{
+    AntColonyBpp9000T* colony = freshColony();
+    ASSERT_NE(colony, nullptr) << colonyInitFailure();
+
+    // Saves with the given version, then checks and loads it.
+    const auto usable = [colony](unsigned int version)
+    {
+        EXPECT_TRUE(colony->saveSnapshot(TEST_EPOCH, NULL, TEST_INITIAL_TICK));
+        const unsigned long long headerBytes = sizeof(AntColonySnapshotMeta) + sizeof(AnchorRing) + sizeof(AntColonyBpp9000T::ExportSet);
+        std::vector<unsigned char> header(headerBytes);
+        EXPECT_EQ(load(ANT_SNAPSHOT_HEADER_FILENAME, headerBytes, header.data()), (long long)headerBytes);
+        AntColonySnapshotMeta meta;
+        copyMem(&meta, header.data(), sizeof(meta));
+        meta.version = version;
+        copyMem(header.data(), &meta, sizeof(meta));
+        EXPECT_EQ(save(ANT_SNAPSHOT_HEADER_FILENAME, headerBytes, header.data()), (long long)headerBytes);
+        const bool checked = colony->checkSnapshotVersion(TEST_EPOCH, NULL);
+        EXPECT_EQ(colony->loadSnapshot(TEST_EPOCH, NULL, TEST_ROOT_SEED, TEST_THRESHOLD, TEST_INITIAL_TICK), checked);
+        return checked;
+    };
+
+    // A store that is not full has missed nothing.
+    ASSERT_NE(commitRootChild(colony, makeKey(49), 3800, 0, 1099, ANT_STORE_EXTENSION_TICK), ANT_INVALID_INDEX);
+    colony->recordAnchorDigest(ANT_STORE_EXTENSION_TICK, makeKey(1));
+    EXPECT_TRUE(usable(AntColonySnapshotMeta::VERSION_BEFORE_EXTENSION));
+
+    colony->beginEpoch(TEST_ROOT_SEED, TEST_INITIAL_TICK);
+    colony->setErrorThreshold(TEST_THRESHOLD);
+    fillSmallStore(colony);
+    colony->recordAnchorDigest(ANT_STORE_EXTENSION_TICK - 1, makeKey(1));
+    EXPECT_TRUE(usable(AntColonySnapshotMeta::VERSION_BEFORE_EXTENSION));
+
+    colony->recordAnchorDigest(ANT_STORE_EXTENSION_TICK, makeKey(2));
+    EXPECT_FALSE(usable(AntColonySnapshotMeta::VERSION_BEFORE_EXTENSION));
+    EXPECT_TRUE(usable(AntColonySnapshotMeta::VERSION));
+}
+
 // childAnnHash is the only thing tying a record to its stored network, so it is the only check on
 // the pool file. Overwrite the pool behind the colony's back and the load must refuse.
 TEST(TestAntColonySnapshot, CorruptedPoolIsRefused)
@@ -756,13 +850,13 @@ static AntColonyBpp9000T::ReplayKey makeReplayKey(unsigned long long n)
     return k;
 }
 
-// lut[0] carries n so two networks are distinguishable; the rest stays a legal trit.
+// neighbor[0] and neighbor[1] carry n so two networks are distinguishable, every link stays a legal neuron index.
 static AntColonyBpp9000T::Ann makeAnn(unsigned char n)
 {
     AntColonyBpp9000T::Ann a;
     setMem(&a, sizeof(a), 0);
-    a.lut[0] = (unsigned char)(n % 3);
-    a.lut[1] = (unsigned char)((n / 3) % 3);
+    a.neighbor[0] = (unsigned short)(n % BPP9000_POPULATION_THRESHOLD);
+    a.neighbor[1] = (unsigned short)(n / BPP9000_POPULATION_THRESHOLD);
     return a;
 }
 

@@ -40,6 +40,7 @@ LH_IMPORT(logBytes)       void  lh_logBytes(unsigned int ci, unsigned int level,
 LH_IMPORT(k12)            void  lh_k12(const void* in, unsigned int len, void* out32);
 LH_IMPORT(transfer)       long long lh_transfer(const void* dest32, long long amount);
 LH_IMPORT(transferTyped)  long long lh_transferTyped(const void* dest32, long long amount, unsigned int transferType);
+LH_IMPORT(payDividend)    long long lh_payDividend(const void* dest32, long long amount, unsigned long long name, const void* issuer32);
 LH_IMPORT(abort)          void  lh_abort(unsigned int errorCode);
 LH_IMPORT(burn)           long long lh_burn(long long amount, unsigned int contractIndexBurnedFor);
 LH_IMPORT(epoch)          unsigned int lh_epoch();
