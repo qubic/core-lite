@@ -5,6 +5,11 @@
 #ifndef __AVX512F__
 
 #include <lib/platform_common/qintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__)
+#include <cpuid.h>
+#endif
 
 #if defined(_MSC_VER) && !defined(__clang__)
 // MSVC declares the AVX-512 types without /arch:AVX512 too, so SIMDe's own typedefs of them would collide.
@@ -227,6 +232,109 @@ LITE_SIMD_INLINE __m256i liteTritCodeProduct(__m256i a, __m256i b)
 // --- bit deposit and extract ---
 
 #ifndef SIMDE_X86_BMI2_NATIVE
+// The AVX2 build also runs on CPUs without BMI2, and on CPUs that have it but run pdep and pext in microcode, slower
+// than the software versions below. So the instructions are used only on CPUs known to run them fast.
+
+// maxLeaf to vendorEdx are CPUID leaf 0, signature is leaf 1 EAX and features is leaf 7 EBX.
+static inline bool liteIsFastBmi2Cpu(unsigned int maxLeaf, unsigned int vendorEbx, unsigned int vendorEcx, unsigned int vendorEdx,
+    unsigned int signature, unsigned int features)
+{
+    if (maxLeaf < 7 || (features & (1u << 8)) == 0)
+    {
+        return false;
+    }
+    // "GenuineIntel": every Intel CPU with BMI2.
+    if (vendorEbx == 0x756E6547u && vendorEdx == 0x49656E69u && vendorEcx == 0x6C65746Eu)
+    {
+        return true;
+    }
+    // "AuthenticAMD": Zen 3 (family 19h) and later.
+    if (vendorEbx == 0x68747541u && vendorEdx == 0x69746E65u && vendorEcx == 0x444D4163u)
+    {
+        unsigned int family = (signature >> 8) & 0x0F;
+        if (family == 0x0F)
+        {
+            family += (signature >> 20) & 0xFF;
+        }
+        return family >= 0x19;
+    }
+    return false;
+}
+
+static inline bool liteDetectFastBmi2()
+{
+#if defined(_MSC_VER) && defined(_M_X64)
+    int leaf0[4], leaf1[4], leaf7[4] = { 0, 0, 0, 0 };
+    __cpuid(leaf0, 0);
+    __cpuid(leaf1, 1);
+    if (leaf0[0] >= 7)
+    {
+        __cpuidex(leaf7, 7, 0);
+    }
+    return liteIsFastBmi2Cpu((unsigned int)leaf0[0], (unsigned int)leaf0[1], (unsigned int)leaf0[2], (unsigned int)leaf0[3],
+        (unsigned int)leaf1[0], (unsigned int)leaf7[1]);
+#elif defined(__x86_64__)
+    unsigned int maxLeaf = 0, vendorEbx = 0, vendorEcx = 0, vendorEdx = 0;
+    unsigned int signature = 0, features = 0, unusedA = 0, unusedB = 0, unusedC = 0, unusedD = 0;
+    __get_cpuid(0, &maxLeaf, &vendorEbx, &vendorEcx, &vendorEdx);
+    __get_cpuid(1, &signature, &unusedB, &unusedC, &unusedD);
+    __get_cpuid_count(7, 0, &unusedA, &features, &unusedC, &unusedD);
+    return liteIsFastBmi2Cpu(maxLeaf, vendorEbx, vendorEcx, vendorEdx, signature, features);
+#else
+    return false;
+#endif
+}
+
+// False until it is initialized, which only selects the software versions.
+inline bool liteFastBmi2 = liteDetectFastBmi2();
+
+#if (defined(_MSC_VER) && defined(_M_X64)) || defined(__x86_64__)
+#define LITE_HAS_NATIVE_BMI2
+// SIMDe's aliases hide the intrinsics, and GCC and Clang only inline them into code that is built for BMI2.
+LITE_SIMD_INLINE unsigned long long liteNativePdepU64(unsigned long long value, unsigned long long mask)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+#undef _pdep_u64
+    return _pdep_u64(value, mask);
+#else
+    unsigned long long result;
+    __asm__("pdepq %2, %1, %0" : "=r"(result) : "r"(value), "r"(mask));
+    return result;
+#endif
+}
+
+LITE_SIMD_INLINE unsigned long long liteNativePextU64(unsigned long long value, unsigned long long mask)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+#undef _pext_u64
+    return _pext_u64(value, mask);
+#else
+    unsigned long long result;
+    __asm__("pextq %2, %1, %0" : "=r"(result) : "r"(value), "r"(mask));
+    return result;
+#endif
+}
+
+// The engine's lrsInterleave3 with the instruction. The choice is made once per call, because a test in the loop keeps
+// the compiler from vectorizing the software version.
+static inline void liteNativeInterleave3(const unsigned long long* v0, const unsigned long long* v1, const unsigned long long* v2,
+    unsigned long long* out, unsigned long long words)
+{
+    constexpr unsigned long long m0 = 0x9249249249249249ULL;
+    constexpr unsigned long long m1 = 0x2492492492492492ULL;
+    constexpr unsigned long long m2 = 0x4924924924924924ULL;
+    for (unsigned long long j = 0; j < words; ++j)
+    {
+        const unsigned long long a = v0[j];
+        const unsigned long long b = v1[j];
+        const unsigned long long c = v2[j];
+        out[3 * j + 0] = liteNativePdepU64(a, m0) | liteNativePdepU64(b, m1) | liteNativePdepU64(c, m2);
+        out[3 * j + 1] = liteNativePdepU64(a >> 22, m2) | liteNativePdepU64(b >> 21, m0) | liteNativePdepU64(c >> 21, m1);
+        out[3 * j + 2] = liteNativePdepU64(a >> 43, m1) | liteNativePdepU64(b >> 43, m2) | liteNativePdepU64(c >> 42, m0);
+    }
+}
+#endif
+
 // Bit k of value to bit 3 * k, for k below 21.
 LITE_SIMD_INLINE unsigned long long liteSpreadByThree(unsigned long long value)
 {
@@ -263,6 +371,12 @@ LITE_SIMD_INLINE unsigned long long litePdepU64(unsigned long long value, unsign
 // unselected bits below them, counted in blocks of 1 << pass.
 LITE_SIMD_INLINE unsigned long long litePextU64(unsigned long long value, unsigned long long mask)
 {
+#ifdef LITE_HAS_NATIVE_BMI2
+    if (liteFastBmi2)
+    {
+        return liteNativePextU64(value, mask);
+    }
+#endif
     value &= mask;
     unsigned long long unselectedBelow = ~mask << 1;
     for (unsigned int pass = 0; pass < 6; ++pass)
