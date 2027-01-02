@@ -64,6 +64,7 @@ add_executable(
 		lite_ant_colony.cpp
 		ant_pending_solutions.cpp
 		trit_pack.cpp
+		bpp9000_bmi2.cpp
 		custom_qubic_mining_storage.cpp
 		fast_tx_window.cpp
 		catchup_requests.cpp

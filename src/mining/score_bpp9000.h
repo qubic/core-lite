@@ -1926,6 +1926,13 @@ struct ScoreBpp9000
     static void lrsInterleave3(const unsigned long long* v0, const unsigned long long* v1, const unsigned long long* v2,
         unsigned long long* out, unsigned long long words)
     {
+#ifdef LITE_HAS_NATIVE_BMI2
+        if (liteFastBmi2)
+        {
+            liteNativeInterleave3(v0, v1, v2, out, words);
+            return;
+        }
+#endif
         constexpr unsigned long long m0 = 0x9249249249249249ULL;
         constexpr unsigned long long m1 = 0x2492492492492492ULL;
         constexpr unsigned long long m2 = 0x4924924924924924ULL;
